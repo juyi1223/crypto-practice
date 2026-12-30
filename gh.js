@@ -5,7 +5,7 @@ const GH = (() => {
   const err = (code, s) => Object.assign(new Error(code), { code, s });
   async function api(path, o = {}, t = c?.t) {
     if (!t) throw err('nokey'); let r; const ac = new AbortController(), T = setTimeout(() => ac.abort(), 20000);
-    try { r = await fetch('https://api.github.com/' + path, { ...o, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: ac.signal, headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${t}`, 'X-GitHub-Api-Version': '2022-11-28', ...(o.body ? { 'Content-Type': 'application/json' } : {}) } }); } catch { throw err('offline'); } finally { clearTimeout(T); }
+    try { r = await fetch('https://api.github.com/' + path, { ...o, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: ac.signal, headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${t}`, ...(o.body ? { 'Content-Type': 'application/json' } : {}) } }); } catch { throw err('offline'); } finally { clearTimeout(T); }
     if (r.ok) return r.status === 204 ? null : r.json(); let m = ''; try { m = (await r.json()).message || ''; } catch { }
     throw err(r.status === 401 ? 'key' : r.status === 409 || r.status === 422 && /sha/i.test(m) ? 'conflict' : r.status === 404 ? 'missing' : r.status === 429 || r.status === 403 && /rate limit/i.test(m) ? 'busy' : r.status === 403 ? 'readonly' : 'server', r.status);
   }
