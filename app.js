@@ -1150,7 +1150,7 @@ function render() {
   const R = document.documentElement; R.dataset.c = S.colors; R.toggleAttribute('data-sub', SUBS.includes(V) || V === 'words');
   $$('#nav a').forEach(a => a.classList.toggle('on', a.hash === '#' + (V === 'learn' ? 'home' : V)));
   const direct = { learn, words: dict, home, fut: FX.page, grad: PR.grad, market: marketL, chart: chartL, c2c, order, bank, wallet, deposit, withdraw, tx: txView, bills }[V];
-  if (direct) { direct(); if (V === 'c2c' && !S.seen.c2c && !sheet.open) ruleSheet(); return; }
+  if (direct) { direct(); if (V === 'home') paintSync(); if (V === 'c2c' && !S.seen.c2c && !sheet.open) ruleSheet(); return; }
   const id = Eng.seg(S.acct.t).id;
   if (!isL() && !Eng.ready(id)) { view.innerHTML = '<p class="wait">正在载入真实历史行情…</p>'; const v = V; load(id).then(() => { if (V === v) { settle(); render(); } }, () => { if (V === v) view.innerHTML = '<p class="wait">行情没有载入成功。请检查网络，然后重新打开页面。</p>'; }); return; }
   ({ trade, assets })[V]();
