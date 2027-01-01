@@ -1,5 +1,5 @@
 // 没网也能打开页面。行情、记录和钥匙都不存在这里
-const V = '15dbd53332', FILES = ['./', 'manifest.webmanifest', 'icon-192.png', 'icon-180.png', 'desk.css?v=15dbd53332', 'core.js?v=15dbd53332', 'net.js?v=15dbd53332', 'book.js?v=15dbd53332', 'app.js?v=15dbd53332', 'set.js?v=15dbd53332'], C = 'crypto-desk-' + V;
+const V = 'b862cc16c2', FILES = ['./', 'manifest.webmanifest', 'icon-192.png', 'icon-180.png', 'desk.css?v=b862cc16c2', 'core.js?v=b862cc16c2', 'net.js?v=b862cc16c2', 'book.js?v=b862cc16c2', 'app.js?v=b862cc16c2', 'set.js?v=b862cc16c2'], C = 'crypto-desk-' + V;
 self.addEventListener('install', e => e.waitUntil(caches.open(C).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x.startsWith('crypto-desk-') && x !== C).map(x => caches.delete(x)))).then(() => self.clients.claim())));
 const page = async q => { const c = await caches.open(C); try { const r = await Promise.race([fetch(q, { cache: 'no-cache' }), new Promise((_, n) => setTimeout(() => n(new Error('slow')), 4000))]); if (r.ok) return r; throw new Error('bad'); } catch { return await c.match('./') || fetch(q); } };

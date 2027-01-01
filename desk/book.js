@@ -21,7 +21,7 @@ const Book = (() => {
   const out = o => JSON.stringify(o, null, 1) + '\n', newer = (a, b) => (b && (b.u || 0) >= (a && a.u || 0) ? b : a) || {};
   const DOC = {
     trades: { file: () => 'trades.json', parse: t => JSON.parse(t).rows || [], join: (a, b) => Core.join(a, b), text: v => '{"v":1,"rows":[' + v.map(r => '\n' + JSON.stringify(r)).join(',') + '\n]}\n', mine: () => D.trades, keep: v => { D.trades = v; }, say: '买卖记录' },
-    money: { file: () => 'money.json', parse: t => JSON.parse(t), join: newer, text: out, mine: () => D.money, keep: v => { D.money = v; }, say: '金额和钱包地址' },
+    money: { file: () => 'money.json', parse: t => JSON.parse(t), join: (a, b) => (b.u || 0) >= (a.u || 0) ? { ...a, ...b } : { ...b, ...a }, text: out, mine: () => D.money, keep: v => { D.money = v; }, say: '金额和钱包地址' },
     decide: { file: d => `decide/${d}.json`, parse: t => JSON.parse(t).coins || {}, join: (a, b) => { const o = { ...a }; for (const k in b) o[k] = newer(a[k], b[k]); return o; }, text: (v, d) => out({ v: 1, day: d, by: '主人在网页上点的', coins: v }), mine: d => D.decide[d] || {}, keep: (v, d) => { D.decide[d] = v; }, say: '买不买' },
     list: { file: d => `list/${d}.json`, parse: t => t, join: (a, b) => b || a, text: v => v, mine: d => D.lists[d] || '', keep: (v, d) => { D.lists[d] = v; }, say: '贴进来的名单' },
     hold: { file: () => 'hold.txt', parse: t => t, join: (a, b) => b, text: v => v, mine: () => holdLine(), keep: () => { }, say: '给 Grok Bot 的参数' } };

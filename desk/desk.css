@@ -30,7 +30,7 @@ header{display:flex;flex-direction:column;gap:6px;max-width:720px}.why{font-size
 .slips{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));gap:16px;align-items:start}
 .slip{border:2px solid var(--ink);border-radius:6px;min-width:0}.slip.stop{border-color:var(--red)}
 .top{padding:14px 14px 10px;display:flex;flex-direction:column;gap:8px}.name,.addr,.between{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.addr{align-items:center;margin:-6px 0}
-.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.facts div{display:flex;flex-direction:column}.facts small{color:var(--mute)}
+.name h2{min-width:0;overflow-wrap:anywhere}.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.facts div{display:flex;flex-direction:column}.facts small{color:var(--mute)}
 .signs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:2px solid var(--ink);border-bottom:2px solid var(--ink)}.stop .signs{border-color:var(--red)}
 .signs div{padding:8px 2px 10px;text-align:center;border-left:2px solid var(--ink);display:flex;flex-direction:column}.signs div:first-child{border-left:0}.stop .signs div{border-color:var(--red)}.signs b{font-size:16px;line-height:1.35}.signs .me{background:var(--blue);color:#fff}.signs .badc{background:var(--red);color:#fff}.signs .dim b{color:var(--mute)}
 .foot{padding:12px 14px 14px;display:flex;flex-direction:column;gap:10px;text-wrap:pretty}.foot>button.link{align-self:flex-start;margin:-6px 0}

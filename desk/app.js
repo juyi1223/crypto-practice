@@ -9,7 +9,7 @@ function h(tag, a, ...kids) {
   for (const k of kids.flat(Infinity)) if (k != null && k !== false && k !== '') e.append(k); return e;
 }
 const btn = (text, go, cls = '', a = {}) => h('button' + (cls ? '.' + cls.split(' ').join('.') : ''), { type: 'button', onclick: go, ...a }, text), link = (text, href, cls = 'a') => h('a.' + cls, { href, target: '_blank', rel: 'noopener noreferrer' }, text);
-const cut = a => a.length > 14 ? a.slice(0, 6) + '…' + a.slice(-4) : a, hm = at => /(\d\d?:\d\d)/.exec(at || '')?.[1] || '', nowIso = () => new Date().toISOString(), rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6), rub = () => S.demo ? '假装' : '';
+const cut = a => a.length > 14 ? a.slice(0, 6) + '…' + a.slice(-4) : a, hm = at => /(\d\d?:\d\d)/.exec(at || '')?.[1] || '', nowIso = () => new Date().toISOString(), rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 let toastT; function toast(t) { const e = document.getElementById('toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { e.hidden = true; }, 2800); }
 async function copy(t, said) { try { await navigator.clipboard.writeText(t); toast(said); } catch { sheet('复制下面这段', [h('textarea', { readonly: true, rows: 8, value: t, onfocus: e => e.target.select() })]); } }
 
@@ -30,25 +30,27 @@ const synced = () => { S.sync = !Book.on ? 'off' : Book.left ? 'left' : 'ok'; S.
 
 // ---- 重算 ---- 一天算一次，结果留在本机
 async function calc(force) {
-  if (S.step) return; const { day: d, close } = Core.clock(), held = Core.book(Book.data.trades).hold, want = held.map(x => x.k), had = held.filter(x => x.day < d).map(x => x.k), old = Book.read('desk-calc'); S.fail = null;
-  if (!force && old && old.day === d && old.v === S.R.v && want.every(k => k in old.line) && Date.now() - old.at < 36e5) { S.calc = old; return paint(); }
-  const say = t => { S.step = t; paint(); };
+  if (S.step) return; const { day: d, close } = Core.clock(), held = Core.book(Book.data.trades).hold, want = held.map(x => x.k), old = Book.read('desk-calc'); S.fail = null;
+  // 今天算过的先拿来用；过了一小时，在后台重新算一遍
+  if (old && old.day === d && old.v === S.R.v && want.every(k => k in old.line)) { S.calc = old; paint(); if (!force && Date.now() - old.at < 36e5) return; }
+  const say = t => { S.step = t; if (!S.calc) paint(); };
   try {
     say('正在读比特币的价格'); const first = Core.plus(S.R.from < close ? S.R.from : close, 1 - S.R.big.ma), hint = {}; if (S.got.review?.btc) hint[Core.plus(S.got.review.day, -1)] = { v: +S.got.review.btc, by: 'Claude' };
     const { K, src } = await Net.btc(first, close, hint); say('正在读钱包里的币'); const L = await Net.list(), by = new Map(Core.usable(L, S.R).map(x => [key(x.chainId, x.contractAddress), x])), list = Core.wanted(L, S.R); for (const k of want) if (by.has(k) && !list.includes(by.get(k))) list.push(by.get(k));
     const ks = {}, lost = []; let n = 0; await Net.pool(list, 12, async x => { const k = key(x.chainId, x.contractAddress); try { ks[k] = await Net.candles(x); } catch { lost.push(x.symbol); } if (++n % 8 === 0) say(`正在一个个算，${n} / ${list.length}`); });
-    if (lost.length > list.length * .05) throw Object.assign(new Error(), { code: 'coins', n: lost.length }); S.calc = result({ d, close, K, src, list, ks, want, had, lost, seen: list.length }); Book.write('desk-calc', S.calc);
+    if (lost.length > list.length * .05) throw Object.assign(new Error(), { code: 'coins', n: lost.length }); S.calc = result({ d, close, K, src, list, ks, held, lost, seen: list.length }); Book.write('desk-calc', S.calc);
   } catch (e) { S.fail = e; } S.step = ''; paint();
 }
-function result({ d, close, K, src, list, ks, want, had, lost = [], seen }) {
-  const R = S.R, sw = Core.sw(K, R, close), B = Core.big(K, R, close), picks = [], line = {}, px = {}, info = {};
+// held：手上的币和买的日子
+function result({ d, close, K, src, list, ks, held, lost = [], seen }) {
+  const R = S.R, since = new Map(held.map(x => [x.k, x.day])), sw = Core.sw(K, R, close), B = Core.big(K, R, close), picks = [], line = {}, px = {}, info = {};
   for (const x of list) {
-    const k = key(x.chainId, x.contractAddress), c = (ks[k] || []).filter(r => r[0] <= Date.parse(close + 'T00:00:00Z')); if (!c.length) continue; const z = c[c.length - 1], fresh = z[0] === Date.parse(close + 'T00:00:00Z'), p = fresh && !had.includes(k) && Core.pick(c, R);
+    const k = key(x.chainId, x.contractAddress), c = (ks[k] || []).filter(r => r[0] <= Date.parse(close + 'T00:00:00Z')); if (!c.length) continue; const z = c[c.length - 1], fresh = z[0] === Date.parse(close + 'T00:00:00Z'), mine = since.get(k), p = fresh && !(mine < d) && Core.pick(c, R), due = mine ? Core.dueDay(c, R, K, mine) : '';
     if (p) picks.push({ k, s: x.symbol, c: String(x.chainId), a: x.contractAddress, p: p.p, hi: p.hi, low: p.low, vol: p.vol });
-    if (p || want.includes(k)) { line[k] = { close: z[4], low: Core.lowLine(c, R), sell: !fresh || Core.mustSell(c, R, sw.on), gone: !fresh }; px[k] = +x.price || z[4]; info[k] = { dec: x.decimals }; }
+    if (p || mine) { line[k] = { close: z[4], low: Core.lowLine(c, R), sell: !fresh || !!due, due, gone: !fresh }; px[k] = +x.price || z[4]; info[k] = { dec: x.decimals }; }
   }
   // 手上的币：币安不再更新价格，就当下架，要卖；只是这次没读到，就先不下结论
-  for (const k of want) if (!(k in line)) { const x = list.find(y => key(y.chainId, y.contractAddress) === k); line[k] = x && lost.includes(x.symbol) ? { lost: true, sell: !sw.on } : { gone: true, sell: true }; }
+  for (const k of since.keys()) if (!(k in line)) { const x = list.find(y => key(y.chainId, y.contractAddress) === k); line[k] = x && lost.includes(x.symbol) ? { lost: true, sell: !sw.on } : { gone: true, sell: true }; }
   picks.sort((a, b) => b.vol - a.vol); return { v: R.v, at: Date.now(), day: d, close, src, seen, lost, sw, big: B, picks, line, px, info };
 }
 
@@ -78,8 +80,9 @@ function today() {
     !S.demo && !Book.on && h('div.tip', {}, h('div', {}, '还没接上记录本，现在记的只留在这台设备上。'), btn('去接上', () => go('set'), 'small')),
     !S.demo && Book.on && ['bad', 'left'].includes(S.sync) && h('div.tip', {}, h('div', {}, WHY[S.why] || '还有记录没存上去，会自动再试。'), ['key', 'readonly', 'missing'].includes(S.why) ? btn('去设置', () => go('set'), 'small') : btn('再试一次', pull, 'small')),
     W.more.length + W.gone.length > 0 && h('div.tip.list', {}, h('b', {}, '钱包里有买卖还没记'), W.more.map(w => h('div.line', {}, h('span', {}, `买了 ${w.s}，花了 ${u(w.usdt)} USDT，现在有 ${cnt(w.qty)} 个`), h('div.links', {}, btn('记下来', () => takeNew(w), 'small'), btn('不是小头买的', () => notMine(w), 'link')))), W.gone.map(z => h('div.line', {}, h('span', {}, `${z.s} 已经不在钱包里了` + (z.su ? `，卖了 ${u(z.su)} USDT` : '')), btn('记下来', () => sellSheet(z, z.su), 'small')))),
+    !S.demo && c && !off && !rv && ask + buy > 0 && h('div.tip', {}, h('div', {}, 'Claude 还没评估，先叫它看一遍再买。'), btn('请 Claude 评估', () => talk('review'), 'small')),
     act && h('div.box.' + (act === '买' ? 'blue' : 'red'), {}, h('b', {}, act === '买' ? '大头今天要买' : '大头今天要卖'), h('div', {}, act === '买' ? '撤掉没成交的低买单，把大头剩下的钱全部买成比特币，中午前做完。' : '大头的比特币全部卖成 USDT，中午前做完。卖完的钱要是比之前最多的时候还多，多出来的拿走一半。')),
-    sells.length > 0 && h('div.box.red', {}, h('b', {}, off ? '比特币收在开工线下面，小头停工，手上的全部卖掉' : '到了要卖的时候，今天中午前卖掉'), sells.map(z => h('div.line', {}, h('span', {}, `${z.s}，${cnt(z.qty)} 个${lost.includes(z) ? '，钱包里好像已经没有了' : c.line[z.k].gone ? '，被币安下架了' : off ? '' : '，跌破卖出线'}`), btn('卖好了，记下来', () => sellSheet(z, z.su), 'white')))),
+    sells.length > 0 && h('div.box.red', {}, h('b', {}, off ? '比特币收在开工线下面，小头停工，手上的全部卖掉' : '到了要卖的时候，今天中午前卖掉'), sells.map(z => h('div.line', {}, h('span', {}, `${z.s}，${cnt(z.qty)} 个${lost.includes(z) ? '，钱包里好像已经没有了' : c.line[z.k].gone ? '，被币安下架了' : c.line[z.k].due && c.line[z.k].due < day() ? `，${date(c.line[z.k].due).md}就该卖了` : off ? '' : '，跌破卖出线'}`), btn('卖好了，记下来', () => sellSheet(z, z.su), 'white')))),
     twice && h('div.box.blue', {}, h('b', {}, `小头到 ${u(b.pot)} 了，翻倍了`), h('div', {}, `今天把本金 ${u(start())} USDT 转去大头，只做这一次。` + (cut1.length ? `现钱只有 ${u(b.cash)}，先从每个币里卖掉一点凑够。` : '')), cut1.length ? cut1.map(z => h('div.line', {}, h('span', {}, `${z.s} 卖 ${cnt(z.qty)} 个`), btn('卖好了，记下来', () => sellSheet(z), 'white'))) : btn('转好了', () => { addRow({ side: '转', part: '小头', s: 'USDT', c: '', a: '', qty: 0, usdt: start(), src: '手填' }); paint(); }, 'white')),
     broke && !off && h('div.box.red', {}, h('b', {}, `小头只剩 ${u(b.pot)}，先停`), h('div', {}, '照规则不再买新的，也不补钱。叫 Claude 复盘，再决定要不要继续。')),
     all.length > 0 && h('div.slips', {}, all.map(x => slip(x, amt)))), side(c, b, g, rv, ask, sells.length, off, diff)];
@@ -90,7 +93,7 @@ function slip(x, amt) {
   const say = x.bad && x.st !== 'own' ? `别买：${x.bad}。` : q ? q.short + '。' : x.level ? (x.level === '没查到' ? '程序没查到安全报告，先别买，叫 Claude 看看。' : `程序查过：没有税，没有风险${x.warn.length ? '。提醒：' + x.warn.join('、') : '，也没有提醒'}。`) : '还没查安全。先叫 Claude 评估，再决定买不买。';
   const pts = q ? [...(q.what ? [['这是什么币', q.what]] : []), ...q.points, ...(q.news ? [['有没有坏消息', q.news]] : [])] : [], me = { off: '不用审', bad: '不买', own: '买了', no: '不买', buy: '买', ask: '待定', full: '没名额', stop: '先停', poor: '钱不够' }[x.st];
   return h('article.slip' + (x.bad && x.st !== 'own' ? '.stop' : ''), { 'aria-label': x.s },
-    h('div.top', {}, h('div.name', {}, h('h2', {}, x.s), h('span.mute', {}, CH[x.c] || x.c)), h('div.facts', {}, [['收盘价', price(x.p)], [`前 ${S.R.small.high} 天最高`, price(x.hi)], ['当天成交', money(x.vol)]].map(f => h('div', {}, h('small', {}, f[0]), h('b', {}, f[1])))), h('div.addr', {}, h('span.mute', {}, '合约'), btn(cut(x.a) + ' 复制', () => copy(x.a, `已复制 ${x.s} 的合约地址`), 'link', { 'aria-label': `复制 ${x.s} 的合约地址` }))),
+    h('div.top', {}, h('div.name', {}, h('h2', {}, x.s), h('span.mute', {}, CH[x.c] || x.c)), h('div.facts', {}, [['收盘价', price(x.p)], [`${S.R.small.high} 天最高`, price(x.hi)], ['当天成交', money(x.vol)]].map(f => h('div', {}, h('small', {}, f[0]), h('b', {}, f[1])))), h('div.addr', {}, h('span.mute', {}, '合约'), btn(cut(x.a) + ' 复制', () => copy(x.a, `已复制 ${x.s} 的合约地址`), 'link', { 'aria-label': `复制 ${x.s} 的合约地址` }))),
     h('div.signs', {}, cell('Grok Bot', x.grok ? '挑了' : g ? '没挑' : '没交', x.grok ? '' : g ? 'badc' : 'dim'), cell('重算', x.mine === null || !c ? '没算' : x.mine ? x.grok ? x.same ? '一样' : '价格不同' : '有它' : '没有', x.mine === false || x.mine && x.grok && !x.same ? 'badc' : x.mine === null ? 'dim' : ''), cell('Claude', q ? { ok: '没问题', warn: '有提醒', no: '别买' }[q.verdict] : '没评估', q ? q.verdict === 'no' ? 'badc' : '' : 'dim'), cell('你', me, x.st === 'ask' ? 'me' : ['off', 'full', 'stop', 'bad', 'poor'].includes(x.st) ? 'dim' : '')),
     h('div.foot', {}, h('div', {}, say), pts.length > 0 && btn(more ? '收起评估' : '看 Claude 的评估', () => { S.open[id] = !more; paint(); }, 'link', { 'aria-expanded': String(!!more) }), more && h('dl', {}, pts.map(p => [h('dt', {}, p[0]), h('dd', {}, p[1])])),
       x.st === 'ask' && h('div.two', {}, btn(`买 ${u(amt)} USDT`, () => decide(x, 'buy'), 'blue'), btn('不买', () => noSheet(x), 'line')),
@@ -141,15 +144,16 @@ function sellSheet(z, su) {
   sheet(`${z.s} 卖好了`, [got.el, qty.el, note, h('div.two', {}, btn('记下来', () => { if (!(got.v >= 0) || got.i.value.trim() === '' || !(qty.v > 0)) { note.textContent = '先填收到多少 USDT。'; return; } const r = p ? got.v / (qty.v * p) : 1; if ((r > 1.4 || r < .6) && !sure++) { note.textContent = '和昨天的收盘价差很多。数字对吗？对的话再点一次。'; return; } addRow({ side: '卖', part: '小头', s: z.s, c: z.c, a: z.a, qty: Math.min(qty.v, z.qty), usdt: got.v, src: su ? '钱包' : '手填', p }); shut(); paint(); toast(`${z.s} 记好了`); }, 'blue'), btn('还没卖', shut, 'line'))]);
 }
 function rowSheet(r) {
-  const cost = field(r.side === '买' ? '花了多少 USDT' : '收到多少 USDT', { value: String(r.usdt) }), qty = field('多少个 ' + r.s, { value: String(+(+r.qty).toPrecision(10)) }), set = o => () => { const v = { ...r, ...(o || { usdt: cost.v, qty: qty.v, src: '手填' }), u: Date.now() }; if (!o && (!(v.usdt >= 0) || !(v.qty >= 0))) return; if (S.demo) S.demo.rows = Core.join(S.demo.rows, [v]); else Book.mark('trades', Core.join(rows(), [v])).then(synced); shut(); paint(); };
+  const cost = field(r.side === '买' ? '花了多少 USDT' : '收到多少 USDT', { value: String(r.usdt) }), qty = field('多少个 ' + r.s, { value: String(+(+r.qty).toPrecision(10)) }), set = o => () => { const v = { ...r, ...(o || { usdt: cost.v, qty: qty.v, src: '改过' }), u: Date.now() }; if (!o && (!(v.usdt >= 0) || !(v.qty >= 0))) return; if (S.demo) S.demo.rows = Core.join(S.demo.rows, [v]); else Book.mark('trades', Core.join(rows(), [v])).then(synced); shut(); paint(); };
   sheet(`改这一笔：${date(r.day).md}${r.side} ${r.s}`, [cost.el, r.side !== '转' && qty.el, h('div.two', {}, btn('改好了', set(null), 'blue'), btn('删掉这一笔', set({ del: 1 }), 'line'))]);
 }
 
 // ---- 手上的币 ----
 function hold() {
-  const c = C(), b = book(), A = S.demo ? null : S.bn ? { btc: coinOf(S.bn.coins, 'BTC'), usdt: coinOf(S.bn.coins, 'USDT'), by: '币安，刚刚读的' } : S.got.account ? { btc: +S.got.account.btc, usdt: +S.got.account.usdt, by: `Claude ${date(S.got.account.day).md}从币安读的` } : null, B = c && c.big, px = c ? c.sw.close : 0;
+  const c = C(), b = book(), A = S.demo ? null : S.bn ? { btc: coinOf(S.bn.coins, 'BTC'), usdt: coinOf(S.bn.coins, 'USDT'), by: '币安，刚刚读的' } : S.got.account && S.got.account.seen ? { btc: +S.got.account.btc, usdt: +S.got.account.usdt, by: `Claude ${date(S.got.account.seen.slice(0, 10)).md}从币安读的` } : null, skip = Book.data.money.skip || [], B = c && c.big, px = c ? c.sw.close : 0;
   return [h('div.main.wide', {}, h('header', {}, h('h1', {}, b.hold.length ? `小头手上有 ${b.hold.length} 个` : '小头手上没有币'), h('div.why', {}, b.hold.length || b.done.length ? `小头现在 ${u(b.pot)} USDT，开始时 ${u(start())}。` + (b.out ? `已经把 ${u(b.out)} 转去大头。` : '') : '买了以后在“今天”那页记下来，这里会每天看要不要卖。')),
     b.hold.length > 0 && h('div.list', {}, b.hold.map(z => { const l = c && c.line[z.k], r = z.now == null ? null : z.now / z.cost - 1; return h('div.item', {}, h('div', {}, h('b.big', {}, z.s), h('div.mute', {}, `${date(z.day).md}花 ${u(z.cost)} 买的，${cnt(z.qty)} 个`), l && !l.gone && h('div.mute', {}, l.lost ? '这次没读到价格，过一会儿再算一次' : l.sell ? '今天要卖' : `收盘跌破 ${price(l.low)} 就卖，这条线每天会变`), l && l.gone && h('div.red', {}, '被币安下架，没有新价格了，今天就卖')), h('div.right', {}, r != null && h('b.' + (r >= 0 ? 'blue' : 'red'), {}, `现在值 ${u(z.now)}`), l && l.sell ? btn('卖好了，记下来', () => sellSheet(z), 'redb small') : S.chk && S.chk[z.k] ? h('small.mute', {}, S.chk[z.k]) : null)); }), !S.demo && b.hold.some(z => Net.canRead(z.c, Book.data.money)) && btn('和钱包对一下', checkWallet, 'link')),
+    !S.demo && skip.length > 0 && h('div.between', {}, h('span.mute', {}, `钱包里有 ${skip.length} 个币，你说过不是小头买的`), btn('重新问我', () => { Book.mark('money', { ...Book.data.money, skip: [], u: Date.now() }).then(synced); go('today'); }, 'link')),
     h('section', {}, h('h3', {}, '大头：比特币'), A ? h('div', {}, `${+A.btc.toFixed(8)} 个，约 ${u(A.btc * px)} USDT`, h('span.mute', {}, `（${A.by}）`)) : h('div.mute', {}, S.demo ? '演习只练小头。' : '接上币安只读钥匙，这里会显示你有多少。'),
       B && h('div.mute', {}, B.on ? `收盘跌破 ${num(B.sell)} 全部卖掉。` : `收盘高过 ${num(B.buy)}，撤掉低买单，剩下的钱全部买进。`)),
     B && B.lows.length > 0 && h('section', {}, h('h3', {}, '比特币的低买价位'), h('div.mute', {}, '每一档用大头的五分之一，自己在币安现货挂限价买单。'), B.lows.map((l, i) => { const on = S.bn && S.bn.orders.some(o => Math.abs(o.p / l.p - 1) < .01); return h('div.between.row', {}, h('b', {}, num(l.p)), h('span.mute', {}, l.hit ? '已经到过这个价' : !S.bn ? '' : on ? '单子挂着' : '还没挂')); })))];

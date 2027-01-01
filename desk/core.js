@@ -26,6 +26,8 @@ const Core = (() => {
     return z[4] > hi && z[5] >= s.volume ? { p: z[4], hi, low: lowLine(k, R), vol: z[5] } : null;
   }
   const mustSell = (k, R, on) => k.length > R.small.low && (!on || k[k.length - 1][4] < lowLine(k, R));
+  // 从买的那天起一天天看，第一次该卖是哪天动手。漏看几天也不会忘
+  const dueDay = (k, R, K, from) => { for (let i = 0; i < k.length; i++) { const d = iso(k[i][0]); if (d >= from && mustSell(k.slice(0, i + 1), R, sw(K, R, d).on)) return plus(d, 1); } return ''; };
   const usable = (L, R) => L.filter(x => !x.stockState && !x.rwaInfo && !R.skip.includes(x.symbol));
   const wanted = (L, R) => usable(L, R).filter(x => !x.offline && !x.fullyDelisted && +(x.volume24h || 0) > R.small.volume * .3);
 
@@ -81,7 +83,7 @@ const Core = (() => {
     for (const h of hold) {
       if (fresh(h.k)) continue; const w = M.get(h.k), r = h.rows[0];
       if (!w || w.qty < h.qty * .02) gone.push({ ...h, su: w && h.rows.length === 1 && w.ns ? w.su : 0 });
-      else if (h.rows.length === 1 && !w.ns && w.bu > 0 && !off(w.qty, w.bq, .02) && (!w.from || Math.abs(Date.parse(w.from.slice(0, 10)) - Date.parse(h.day)) <= MS) && r.src !== '钱包' && (off(r.qty, w.bq, .001) || off(r.usdt, w.bu, .001))) fix.push({ ...r, qty: w.bq, usdt: +w.bu.toFixed(4), src: '钱包' });
+      else if (h.rows.length === 1 && !w.ns && w.bu > 0 && !off(w.qty, w.bq, .02) && (!w.from || Math.abs(Date.parse(w.from.slice(0, 10)) - Date.parse(h.day)) <= MS) && ['估的', '手填'].includes(r.src) && (off(r.qty, w.bq, .001) || off(r.usdt, w.bu, .001))) fix.push({ ...r, qty: w.bq, usdt: +w.bu.toFixed(4), src: '钱包' });
     }
     for (const w of M.values()) if (!hold.some(h => h.k === w.k) && !skip.includes(w.k) && !fresh(w.k) && w.bu > 0 && w.qty > w.bq * .02) more.push({ ...w, usdt: +(w.bu * Math.min(1, w.qty / w.bq)).toFixed(4) });
     return { fix, gone, more };
@@ -98,6 +100,6 @@ const Core = (() => {
   const qty = x => x >= 1000 ? num(x) : x >= 1 ? String(+x.toFixed(2)) : String(+Number(x).toPrecision(3));
   const date = d => { const [y, m, n] = d.split('-').map(Number); return { y, m, n, md: `${m} 月 ${n} 日`, full: `${y} 年 ${m} 月 ${n} 日` }; };
   const pct = (x, n = 0) => (x > 0 ? '+' : x < 0 ? '−' : '') + num(Math.abs(x) * 100, n) + '%';
-  return { iso, plus, clock, mean, gaps, big, sw, pick, lowLine, mustSell, usable, wanted, stamp, readList, key, coin, merge, stopBy, book, settle, bigBook, join, num, price, money, u, qty, date, pct };
+  return { iso, plus, clock, mean, gaps, big, sw, pick, lowLine, mustSell, dueDay, usable, wanted, stamp, readList, key, coin, merge, stopBy, book, settle, bigBook, join, num, price, money, u, qty, date, pct };
 })();
 if (typeof module !== 'undefined') module.exports = Core;
