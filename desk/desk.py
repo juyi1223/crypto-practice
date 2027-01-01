@@ -130,9 +130,15 @@ def candles(x, n=30):
     """[开盘时间, 开, 高, 低, 收, 成交额]，只要已经收盘的。"""
     now = int(time.time() * 1000)
     for q in ('USDT', 'USDC'):
-        r = get(WEB3 + f'v1/public/alpha-trade/klines?symbol={x["alphaId"]}{q}&interval=1d&limit={n}').get('data')
-        if r:
-            return [[int(k[0]), *map(float, k[1:5]), float(k[7])] for k in r if int(k[6]) < now]
+        for i in range(5):
+            j = get(WEB3 + f'v1/public/alpha-trade/klines?symbol={x["alphaId"]}{q}&interval=1d&limit={n}')
+            if str(j.get('code')) in ('000000', '-1000', '-1121'):  # 后两个是说没有这种行情，换 USDC 再问
+                break
+            time.sleep(.5 * (i + 1))
+        else:
+            raise Stop('币安行情太忙，过几分钟再跑一次')
+        if j.get('data'):
+            return [[int(k[0]), *map(float, k[1:5]), float(k[7])] for k in j['data'] if int(k[6]) < now]
     return []
 
 
@@ -159,16 +165,20 @@ def audit(x):
     return d.get('riskLevelEnum') or '', f'{tax:g}', [SAY.get(t, t) for k, t in hit if k == 'RISK'], [SAY.get(t, t) for k, t in hit if k != 'RISK']
 
 
-def wallet(address, chains):
-    """钱包地址是公开的，用它只能看，不能动钱。返回 {(链, 合约): (符号, 数量)}。"""
-    out = {}
+def wallet(address, chains, own):
+    """钱包地址是公开的，用它只能看，不能动钱。每个币一行：符号、链、合约、现在多少个、
+    买过几次、买到多少个、花了多少、卖过几次、卖掉多少个、收到多少、第一次买、最后一次买卖。"""
+    n = lambda v: g(float(v or 0))
+    at = lambda ms: f'{dt.datetime.fromtimestamp(int(ms) / 1000, dt.timezone.utc):%Y-%m-%dT%H:%M}' if ms else ''
+    out = []
     for c in chains:
-        for off in range(0, 2000, 500):
-            r = get(WEB3 + f'v3/public/wallet-direct/buw/wallet/address/pnl/active-position-list/ai?address={address}&chainId={c}&offset={off}', None, {'clienttype': 'web', 'clientversion': '1.2.0'})
-            rows = (r.get('data') or {}).get('list') or []
-            out.update({(c, x['contractAddress'].lower()): (x['symbol'], x['remainQty']) for x in rows})
-            if len(rows) < 500:
-                break
+        r = get(WEB3 + f'v3/public/wallet-direct/buw/wallet/address/pnl/active-position-list/ai?address={address}&chainId={c}&offset=0', None, {'clienttype': 'web', 'clientversion': '1.2.0'})
+        if str(r.get('code')) != '000000':
+            raise Stop('读不到钱包')
+        for x in (r.get('data') or {}).get('list') or []:
+            if (c, x['contractAddress'].lower()) in own and (x.get('buyCnt') or float(x.get('remainQty') or 0) * float(x.get('price') or 0) > 1):
+                out.append([x['symbol'], c, x['contractAddress'], n(x.get('remainQty')), str(x.get('buyCnt') or 0), n(x.get('buyQty')), n(x.get('buyAmtUsd')),
+                            str(x.get('sellCnt') or 0), n(x.get('sellQty')), n(x.get('sellAmtUsd')), at(x.get('openTime')), at(x.get('lastTxTime'))])
     return out
 
 
@@ -213,29 +223,33 @@ def main(argv):
     L, want, mine = coins(R, held)
     with cf.ThreadPoolExecutor(20) as ex:
         seen = list(zip(want, ex.map(candles, want)))
-    buy, hold, found = [], [], set()
+    buy, hold, found, old = [], [], set(), []
+    shut = int(dt.datetime(last.year, last.month, last.day, tzinfo=dt.timezone.utc).timestamp() * 1000)  # 最后一根日线该是这一天
     for x, k in seen:
-        if mine(x) and len(k) > s['low']:
-            low = min(r[3] for r in k[-s['low'] - 1:-1])
+        fresh = bool(k) and k[-1][0] == shut
+        if mine(x):
+            low = min([r[3] for r in k[-s['low'] - 1:-1]] or [0])
             found |= {x['symbol'].lower(), x['contractAddress'].lower()}
-            hold.append([x['symbol'], str(x['chainId']), x['contractAddress'], g(k[-1][4]), g(low), '卖' if k[-1][4] < low or not sw else '拿着'])
-        elif not mine(x):
+            hold.append([x['symbol'], str(x['chainId']), x['contractAddress'], g(k[-1][4] if k else 0), g(low), '拿着' if fresh and sw and k[-1][4] >= low else '卖'])
+            old += [] if fresh else [x['symbol']]
+        elif fresh:
             p = picks(x, k, R)
             if p:
                 buy.append((k[-1][5], x, k[-1][4], *p))
     buy.sort(key=lambda r: -r[0])
     with cf.ThreadPoolExecutor(8) as ex:
         safe = list(ex.map(lambda r: audit(r[1]), buy))
-    W = {}
-    for key in ('wallet', 'sol'):
-        if A.get(key):
-            W.update(wallet(A[key], ['56', '1', '8453'] if key == 'wallet' else ['CT_501']))
-    own = {(str(x['chainId']), x['contractAddress'].lower()) for x in L}
+    W, own, blind = [], {(str(x['chainId']), x['contractAddress'].lower()) for x in L}, False
+    try:
+        for key, chains in (('wallet', ('56', '1', '8453')), ('sol', ('CT_501',))):
+            W += wallet(A[key], chains, own) if A.get(key) else []
+    except Stop:
+        blind = True
     now = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
     o = {'v': 1, 'by': 'Grok Bot', 'at': f'{now:%Y-%m-%d %H:%M}', 'day': str(last + DAY), 'close': str(last), 'btc': f'{c:.2f}', 'ma50': f'{m50:.2f}', 'ma100': f'{B["ma"]:.2f}',
          'switch': '开' if sw else '关', 'big': B['act'], 'seen': str(len(seen)), 'rules': R['v'],
          'buy': [[x['symbol'], str(x['chainId']), x['contractAddress'], g(p), g(hi), g(low), f'{v:.0f}', a[0], a[1], '、'.join(a[2]), '、'.join(a[3])] for (v, x, p, hi, low), a in zip(buy, safe)],
-         'hold': hold, 'wallet': [[v[0], k[0], k[1], v[1]] for k, v in W.items() if k in own]}
+         'hold': hold, 'wallet': W}
     o['sum'] = stamp(o)
     # ---- 发给主人的话 ----
     T, sell = [], [r[0] for r in hold if r[5] == '卖']
@@ -250,9 +264,13 @@ def main(argv):
                   f'小头开关开着，今天挑出 {len(buy)} 个，不过手上已经有 {len(hold)} 个，满了，今天不买。') if buy else '小头开关开着，今天没有挑到币。')
     else:
         T.append(f'小头开关关着（比特币要收在 {m50:,.0f} 以上），今天不买。' + (f'名单只供核对：{names}。' if buy else ''))
+    if old:
+        T.append(f'{"、".join(old)} 被币安下架，没有新价格了，所以也要卖。')
     lost = [h for h in held if h.lower() not in found]
     if lost:
         T.append(f'手上的 {"、".join(lost)} 在币安名单里没找到，请主人核对。')
+    if blind:
+        T.append('钱包这次没读到，不影响名单。')
     print('\n==== 发给主人的话（原样发，不要改）====\n' + '\n'.join(T))
     rows = lambda k: '[' + ','.join('\n  ' + json.dumps(r, ensure_ascii=False, separators=(',', ':')) for r in o[k]) + (']' if not o[k] else '\n ]')
     text = '{\n ' + ',\n '.join(f'"{k}":' + (rows(k) if k in ('buy', 'hold', 'wallet') else json.dumps(v, ensure_ascii=False)) for k, v in o.items()) + '\n}\n'

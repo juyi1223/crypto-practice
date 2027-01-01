@@ -73,6 +73,19 @@ const Core = (() => {
     const hold = [...H.values()].map(h => ({ ...h, now: price[h.k] ? h.qty * price[h.k] : null })), worth = hold.reduce((s, h) => s + (h.now ?? h.cost), 0);
     return { hold, done, cash, out, pot: cash + worth, worth };
   }
+  // 钱包里真实的买卖，一行是 [符号, 链, 合约, 现在多少, 买几次, 买到多少, 花了多少, 卖几次, 卖掉多少, 收到多少, 第一次买, 最后一次买卖]
+  const purse = r => ({ s: r[0], c: r[1], a: r[2], k: key(r[1], r[2]), qty: +r[3], nb: +r[4], bq: +r[5], bu: +r[6], ns: +r[7], sq: +r[8], su: +r[9], from: r[10] || r[11] || '' });
+  // 拿钱包和账本对一遍。t 是看钱包的时间，那以后记的先不管。fix：能直接改成真实数字的；gone：钱包里已经没有的；more：钱包里有、还没记的
+  function settle(rows, W, t, skip = []) {
+    const fix = [], gone = [], more = [], M = new Map(W.map(purse).map(w => [w.k, w])), hold = book(rows).hold, fresh = k => rows.some(r => !r.del && r.c && key(r.c, r.a) === k && Date.parse(r.at) > t - 3e5), off = (a, b, n) => Math.abs(a / b - 1) > n;
+    for (const h of hold) {
+      if (fresh(h.k)) continue; const w = M.get(h.k), r = h.rows[0];
+      if (!w || w.qty < h.qty * .02) gone.push({ ...h, su: w && h.rows.length === 1 && w.ns ? w.su : 0 });
+      else if (h.rows.length === 1 && !w.ns && w.bu > 0 && !off(w.qty, w.bq, .02) && (!w.from || Math.abs(Date.parse(w.from.slice(0, 10)) - Date.parse(h.day)) <= MS) && r.src !== '钱包' && (off(r.qty, w.bq, .001) || off(r.usdt, w.bu, .001))) fix.push({ ...r, qty: w.bq, usdt: +w.bu.toFixed(4), src: '钱包' });
+    }
+    for (const w of M.values()) if (!hold.some(h => h.k === w.k) && !skip.includes(w.k) && !fresh(w.k) && w.bu > 0 && w.qty > w.bq * .02) more.push({ ...w, usdt: +(w.bu * Math.min(1, w.qty / w.bq)).toFixed(4) });
+    return { fix, gone, more };
+  }
   const bigBook = rows => { let qty = 0, cost = 0; for (const r of rows) if (r.part === '大头' && !r.del) { if (r.side === '买') { qty += r.qty; cost += r.usdt; } else if (r.side === '卖') { cost *= Math.max(0, 1 - r.qty / (qty || 1)); qty = Math.max(0, qty - r.qty); } } return { qty, cost }; };
   // 两台设备都写过时合在一起：同一笔取后改的那份
   const join = (a, b) => { const M = new Map(); for (const r of [...a, ...b]) { const o = M.get(r.id); if (!o || (r.u || 0) >= (o.u || 0)) M.set(r.id, r); } return [...M.values()].sort((x, y) => x.at < y.at ? -1 : x.at > y.at ? 1 : x.id < y.id ? -1 : 1); };
@@ -82,8 +95,9 @@ const Core = (() => {
   const price = x => !isFinite(x) ? '—' : x >= 1000 ? num(x) : x >= 1 ? String(+x.toPrecision(5)) : x >= 1e-4 ? String(+x.toPrecision(4)) : x > 0 ? x.toFixed(Math.min(18, 3 - Math.floor(Math.log10(x)))).replace(/0+$/, '') : '0';
   const money = v => v >= 1e8 ? num(v / 1e8, 1) + ' 亿美元' : v >= 1e4 ? num(v / 1e4) + ' 万美元' : num(v) + ' 美元';
   const u = x => num(x, Math.abs(x) < 1000 && Math.abs(x - Math.round(x)) > .004 ? 2 : 0);
+  const qty = x => x >= 1000 ? num(x) : x >= 1 ? String(+x.toFixed(2)) : String(+Number(x).toPrecision(3));
   const date = d => { const [y, m, n] = d.split('-').map(Number); return { y, m, n, md: `${m} 月 ${n} 日`, full: `${y} 年 ${m} 月 ${n} 日` }; };
   const pct = (x, n = 0) => (x > 0 ? '+' : x < 0 ? '−' : '') + num(Math.abs(x) * 100, n) + '%';
-  return { iso, plus, clock, mean, gaps, big, sw, pick, lowLine, mustSell, usable, wanted, stamp, readList, key, coin, merge, stopBy, book, bigBook, join, num, price, money, u, date, pct };
+  return { iso, plus, clock, mean, gaps, big, sw, pick, lowLine, mustSell, usable, wanted, stamp, readList, key, coin, merge, stopBy, book, settle, bigBook, join, num, price, money, u, qty, date, pct };
 })();
 if (typeof module !== 'undefined') module.exports = Core;

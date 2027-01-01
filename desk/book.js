@@ -46,6 +46,8 @@ const Book = (() => {
     const [list, review, account, recaps] = await Promise.all([get(`list/${day}.json`), json(`review/${day}.json`), json('account.json'), names('recap')]); keep();
     const newest = recaps.filter(f => /^\d{4}-\d\d-\d\d\.json$/.test(f)).sort().pop(); return { ...R, list: list ? list.text : D.lists[day] || null, review, account, recap: newest ? await json('recap/' + newest) : null };
   }
+  // 别的设备上审过的日子，看“记录”时才去读
+  async function history() { if (!c) return; const miss = (await names('decide')).map(f => f.slice(0, -5)).filter(d => /^\d{4}-\d\d-\d\d$/.test(d) && !D.decide[d]).sort().slice(-60); await Net.pool(miss, 6, async d => { const r = await get(`decide/${d}.json`); if (r) try { D.decide[d] = DOC.decide.parse(r.text); } catch { } }); keep(); return miss.length; }
   async function open(t) {
     t = t.trim(); if (!/^github_pat_\w{20,}$/.test(t)) throw err('shape'); const r = await api(`repos/${repo}`, {}, t); if (!r.private) throw err('public'); const old = c; c = { t, r: repo };
     try { const f = await get('hold.txt'); await put('hold.txt', f && f.text || '\n', f && f.sha, '工作台：接上一台设备'); } catch (e) { c = old; throw e; }
@@ -53,5 +55,5 @@ const Book = (() => {
   }
   const close = () => { write(KEY, null); c = null; shared = false; };
   const keyUrl = `https://github.com/settings/personal-access-tokens/new?name=crypto-desk&description=${encodeURIComponent('选币工作台用，只能读写记录本')}&expires_in=366&contents=write`;
-  return { get on() { return !!c; }, get shared() { return shared; }, get data() { return D; }, get left() { return left(); }, get last() { return last; }, owner, base, repo, keyUrl, mark, push, pull, open, close, wire, get, json, put, read, write };
+  return { get on() { return !!c; }, get shared() { return shared; }, get data() { return D; }, get left() { return left(); }, get last() { return last; }, owner, base, repo, keyUrl, mark, push, pull, history, open, close, wire, get, json, put, read, write };
 })();

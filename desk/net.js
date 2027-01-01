@@ -38,7 +38,8 @@ const Net = (() => {
   const W = 'https://web3.binance.com/bapi/defi/v1/public/', body = j => { if (j.code !== '000000') throw err('busy'); return j.data; };
   const list = () => again(async () => body(await ask(W + 'wallet-direct/buw/wallet/cex/alpha/all/token/list', {}, 30000)));
   async function candles(x, n = 30) {
-    const now = Date.now(); for (const q of ['USDT', 'USDC']) { const r = await again(async () => body(await ask(`${W}alpha-trade/klines?symbol=${x.alphaId}${q}&interval=1d&limit=${n}`, {}, 12000)), 4); if (r && r.length) return r.filter(k => +k[6] < now).map(k => [+k[0], +k[1], +k[2], +k[3], +k[4], +k[7]]); }
+    // 有的币没有 USDT 的行情，只有 USDC 的，这时币安回答 -1000 或 -1121
+    const now = Date.now(); for (const q of ['USDT', 'USDC']) { const r = await again(async () => { const j = await ask(`${W}alpha-trade/klines?symbol=${x.alphaId}${q}&interval=1d&limit=${n}`, {}, 12000); return /^-(1000|1121)$/.test(j.code) ? [] : body(j); }, 4); if (r && r.length) return r.filter(k => +k[6] < now).map(k => [+k[0], +k[1], +k[2], +k[3], +k[4], +k[7]]); }
     return [];
   }
 
