@@ -70,7 +70,8 @@ async function boot() {
   Book.wire(() => { const m = Book.data.money, b = Core.book(Book.data.trades, {}, +(m.small || 100)); return [...b.hold.map(z => z.a), `pot=${+b.pot.toFixed(2)}`, m.wallet && 'wallet=' + m.wallet, m.sol && 'sol=' + m.sol].filter(Boolean).join(' ') + '\n'; }); const q = new URLSearchParams(location.search);
   if (navigator.serviceWorker && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
   paint(); document.getElementById('view').addEventListener('focusout', () => setTimeout(() => { if (later) paint(); }, 50)); try { const r = await Net.ask('rules.json', { cache: 'no-cache' }); if (r.small && r.big) S.R = r; } catch { }
-  if (q.has('demo')) return startDemo(); await pull(); readBn(); calc(); addEventListener('online', () => { pull(); if (!S.calc) calc(); }); document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.demo && Date.now() - (S.seenAt || 0) > 6e4) { S.seenAt = Date.now(); if (S.calc && S.calc.day !== Core.clock().day) S.calc = null; pull().then(() => calc()); } }); S.seenAt = Date.now();
-  setInterval(() => { if (!S.demo && !document.hidden && S.calc && S.calc.day !== Core.clock().day) { S.calc = null; pull().then(() => calc()); } }, 60000);  // 开着不关，过了 9 点自己换成新的一天
+  if (q.has('demo')) return startDemo(); await pull(); readBn(); calc(); addEventListener('online', () => { pull(); if (!S.calc) calc(); }); document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.demo && Date.now() - (S.seenAt || 0) > 1e4) { S.seenAt = Date.now(); if (S.calc && S.calc.day !== Core.clock().day) S.calc = null; pull().then(() => calc()); } }); S.seenAt = Date.now();
+  // 开着不关，过了 9 点自己换成新的一天；刚叫过 Claude 的话，半小时里每分钟看一眼写好了没有
+  setInterval(() => { if (S.demo || document.hidden) return; if (S.calc && S.calc.day !== Core.clock().day) { S.calc = null; pull().then(() => calc()); } else if (S.asked && Date.now() - S.asked < 18e5) pull(); }, 60000);
 }
 boot();

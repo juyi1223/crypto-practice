@@ -8,7 +8,9 @@ function h(tag, a, ...kids) {
   for (const k in a || {}) { const v = a[k]; if (v == null || v === false) continue; if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (k === 'value') e.value = v; else e.setAttribute(k, v === true ? '' : v); }
   for (const k of kids.flat(Infinity)) if (k != null && k !== false && k !== '') e.append(k); return e;
 }
-const btn = (text, go, cls = '', a = {}) => h('button' + (cls ? '.' + cls.split(' ').join('.') : ''), { type: 'button', onclick: go, ...a }, text), link = (text, href, cls = 'a') => h('a.' + cls, { href, target: '_blank', rel: 'noopener noreferrer' }, text);
+// iPhone 上点按钮，输入框不会自己失去焦点，页面就不敢更新，所以先让它失去焦点，键盘也跟着收起来
+const unfocus = e => { const a = document.activeElement; if (a && a !== e.currentTarget && /^(INPUT|TEXTAREA)$/.test(a.tagName)) a.blur(); };
+const btn = (text, go, cls = '', a = {}) => h('button' + (cls ? '.' + cls.split(' ').join('.') : ''), { type: 'button', onclick: e => { unfocus(e); return go(e); }, ...a }, text), link = (text, href, cls = 'a') => h('a.' + cls, { href, target: '_blank', rel: 'noopener noreferrer' }, text);
 const cut = a => a.length > 14 ? a.slice(0, 6) + '…' + a.slice(-4) : a, hm = at => /(\d\d?:\d\d)/.exec(at || '')?.[1] || '', nowIso = () => new Date().toISOString(), rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 let toastT; function toast(t) { const e = document.getElementById('toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { e.hidden = true; }, 2800); }
 async function copy(t, said) { try { await navigator.clipboard.writeText(t); toast(said); } catch { sheet('复制下面这段', [h('textarea', { readonly: true, rows: 8, value: t, onfocus: e => e.target.select() })]); } }
@@ -55,7 +57,7 @@ function result({ d, close, K, src, list, ks, held, lost = [], seen }) {
 }
 
 // ---- 同步 ----
-async function pull() { if (!Book.on) { S.sync = 'off'; return paint(); } S.sync = 'wait'; paint(); try { S.got = { ...await Book.pull(Core.clock().day) }; const L = S.got.list && await Core.readList(S.got.list); S.got.listErr = L && L.err; S.got.list = L && L.list || null; takeWallet(); await Book.push(); S.sync = Book.left ? 'left' : 'ok'; S.why = Book.last; } catch (e) { S.sync = 'bad'; S.why = e.code; } paint(); }
+async function pull() { if (!Book.on) { S.sync = 'off'; return paint(); } const had = !!review(); S.sync = 'wait'; paint(); try { S.got = { ...await Book.pull(Core.clock().day) }; if (S.asked && !had && review()) toast('Claude 评估完了'); const L = S.got.list && await Core.readList(S.got.list); S.got.listErr = L && L.err; S.got.list = L && L.list || null; takeWallet(); await Book.push(); S.sync = Book.left ? 'left' : 'ok'; S.why = Book.last; } catch (e) { S.sync = 'bad'; S.why = e.code; } paint(); }
 const WHY = { offline: '没连上网，等一下会自动再试', key: '钥匙过期或者被作废了，去设置里换一把', readonly: '这把钥匙不能写记录本，去设置里换一把', missing: '找不到记录本，钥匙可能没选对仓库', busy: 'GitHub 说太频繁了，过一会儿再试', conflict: '两台设备同时在改，过一会儿再试', server: 'GitHub 出了点问题，过一会儿再试' };
 
 // ---- 今天 ----
@@ -114,12 +116,12 @@ function side(c, b, g, rv, ask, sells, off, diff) {
 function who(g, rv, ask, c, off, diff, sells) {
   const t = k => h('div.between.row', {}, h('span', {}, k[0]), h('b' + (k[2] ? '.' + k[2] : ''), {}, k[1]));
   return h('section', {}, h('h3', {}, '谁做到哪了'), [['Grok Bot', g ? `${hm(g.at)} 交了名单` : S.got.listErr === 'sum' ? '抄错了数字' : '还没交', g ? '' : 'red'], ['网页重算', S.step ? '正在算' : !c ? '没算出来' : diff ? `有 ${diff} 处对不上` : g ? '算完，一样' : '算完了', c && !diff ? '' : 'red'], ['Claude', rv ? '评估完了' : '还没评估', ''], ['你', sells ? `要卖 ${sells} 个` : off ? '今天不用审' : ask ? `还差 ${ask} 个` : c ? '审完了' : '', ask || sells ? 'blue' : '']].map(t),
-    btn(rv ? '和 Claude 一起看' : '请 Claude 评估', () => talk('review'), 'out'), !S.demo && c && !S.step && btn('重新算一遍', () => calc(true), 'link'));
+    btn(rv ? '和 Claude 一起看' : '请 Claude 评估', () => talk('review'), 'out'), !S.demo && c && !S.step && btn('刷新，重新算一遍', () => { pull(); calc(true); }, 'link'));
 }
 function talk(kind) {
   const c = C(), E = date(day()), names = [...(c ? c.picks : [])].map(x => `${x.s}（${x.a}）`).join('，'), t = kind === 'review' ? `评估今天的名单，${E.md}：${names || '今天没有挑到币'}。评估完写进记录本，再用大白话告诉我每个币能不能买。做法在记录本的 desk/README.md。` : '复盘：读记录本里的买卖记录，看看每一笔做得对不对、照规则会怎样，写进记录本，再用大白话讲给我听。做法在记录本的 desk/README.md。', url = Book.data.money.claude;
   if (S.demo) return toast('演习里 Claude 已经评估好了，点“看 Claude 的评估”');
-  copy(t, '已复制，去 Claude 的对话里粘贴发送'); if (/^https:\/\/claude\.ai\//.test(url || '')) sheet('发给 Claude', [h('p', {}, '话已经复制好了。打开项目的对话，粘贴，发送。大约一两分钟后回来刷新，就能看到结果。'), h('div.quote', {}, t), h('div.two', {}, link('打开 Claude', url, 'btn.blue'), btn('关掉', shut, 'line'))]);
+  S.asked = Date.now(); copy(t, '已复制，去 Claude 的对话里粘贴发送'); if (/^https:\/\/claude\.ai\//.test(url || '')) sheet('发给 Claude', [h('p', {}, '话已经复制好了。打开项目的对话，粘贴，发送。过几分钟回来，Claude 写好以后，这里会自己更新。'), h('div.quote', {}, t), h('div.two', {}, link('打开 Claude', url, 'btn.blue'), btn('关掉', shut, 'line'))]);
 }
 
 // ---- 弹出的小窗 ----
