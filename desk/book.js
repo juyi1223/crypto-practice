@@ -1,0 +1,57 @@
+// 记录本：你自己私有仓库里的 desk 文件夹。先记在本机，再存上去；两台设备都改过时合在一起，不会互相盖掉
+const Book = (() => {
+  const host = location.hostname.split('.'), owner = host.slice(-2).join('.') === 'github.io' ? host[0] : 'local', base = host.slice(-2).join('.') === 'github.io' ? location.pathname.split('/')[1] : 'crypto-practice', repo = `${owner}/${base}-records`, DIR = 'desk/', BR = 'main';
+  const read = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }, write = (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } };
+  const KEY = 'desk-key', OLD = base + '-key', DATA = 'desk-data', fit = x => x && typeof x.t === 'string' && x.r === repo ? x : null;
+  let c = fit(read(KEY)) || fit(read(OLD)), shared = !fit(read(KEY)) && !!c, D = { trades: [], decide: {}, money: {}, lists: {}, dirty: {}, ...(read(DATA) || {}) };
+  const err = (code, s) => Object.assign(new Error(code), { code, s });
+  async function api(path, o = {}, t = c && c.t) {
+    if (!t) throw err('nokey'); let r; const ac = new AbortController(), T = setTimeout(() => ac.abort(), 20000);
+    try { r = await fetch('https://api.github.com/' + path, { ...o, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: ac.signal, headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${t}`, ...(o.body ? { 'Content-Type': 'application/json' } : {}) } }); } catch { throw err('offline'); } finally { clearTimeout(T); }
+    if (r.ok) return r.status === 204 ? null : r.json(); let m = ''; try { m = (await r.json()).message || ''; } catch { }
+    throw err(r.status === 401 ? 'key' : r.status === 409 || r.status === 422 && /sha/i.test(m) ? 'conflict' : r.status === 404 ? 'missing' : r.status === 429 || r.status === 403 && /rate limit/i.test(m) ? 'busy' : r.status === 403 ? 'readonly' : 'server', r.status);
+  }
+  const enc = s => { const b = new TextEncoder().encode(s); let x = ''; for (let i = 0; i < b.length; i += 8192) x += String.fromCharCode(...b.subarray(i, i + 8192)); return btoa(x); }, dec = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\s/g, '')), z => z.charCodeAt(0)));
+  async function get(p) { try { const f = await api(`repos/${repo}/contents/${DIR}${p}?ref=${BR}`); let b = f.content; if (!b && f.size) b = (await api(`repos/${repo}/git/blobs/${f.sha}`)).content; return { text: dec(b || ''), sha: f.sha }; } catch (e) { if (e.code === 'missing') return null; throw e; } }
+  const json = async p => { const f = await get(p); if (!f) return null; try { return JSON.parse(f.text); } catch { return { broken: true }; } };
+  const names = async dir => { try { return (await api(`repos/${repo}/contents/${DIR}${dir}?ref=${BR}`)).filter(f => f.type === 'file').map(f => f.name); } catch (e) { if (e.code === 'missing') return []; throw e; } };
+  const put = async (p, text, sha, message) => { try { await api(`repos/${repo}/contents/${DIR}${p}`, { method: 'PUT', body: JSON.stringify({ message, content: enc(text), branch: BR, ...(sha ? { sha } : {}) }) }); } catch (e) { throw e.code === 'missing' ? err('readonly', 404) : e; } };
+
+  // 每一样东西存在哪个文件、怎么合、怎么写成文字
+  const out = o => JSON.stringify(o, null, 1) + '\n', newer = (a, b) => (b && (b.u || 0) >= (a && a.u || 0) ? b : a) || {};
+  const DOC = {
+    trades: { file: () => 'trades.json', parse: t => JSON.parse(t).rows || [], join: (a, b) => Core.join(a, b), text: v => '{"v":1,"rows":[' + v.map(r => '\n' + JSON.stringify(r)).join(',') + '\n]}\n', mine: () => D.trades, keep: v => { D.trades = v; }, say: '买卖记录' },
+    money: { file: () => 'money.json', parse: t => JSON.parse(t), join: newer, text: out, mine: () => D.money, keep: v => { D.money = v; }, say: '金额和钱包地址' },
+    decide: { file: d => `decide/${d}.json`, parse: t => JSON.parse(t).coins || {}, join: (a, b) => { const o = { ...a }; for (const k in b) o[k] = newer(a[k], b[k]); return o; }, text: (v, d) => out({ v: 1, day: d, by: '主人在网页上点的', coins: v }), mine: d => D.decide[d] || {}, keep: (v, d) => { D.decide[d] = v; }, say: '买不买' },
+    list: { file: d => `list/${d}.json`, parse: t => t, join: (a, b) => b || a, text: v => v, mine: d => D.lists[d] || '', keep: (v, d) => { D.lists[d] = v; }, say: '贴进来的名单' },
+    hold: { file: () => 'hold.txt', parse: t => t, join: (a, b) => b, text: v => v, mine: () => holdLine(), keep: () => { }, say: '给 Grok Bot 的参数' } };
+  let holdLine = () => '\n'; const wire = f => { holdLine = f; };
+  const keep = () => write(DATA, D), id = (n, d) => d ? n + ' ' + d : n;
+  function mark(n, v, d) { DOC[n].keep(v, d); D.dirty[id(n, d)] = Date.now(); if (n === 'trades' || n === 'money') D.dirty.hold = Date.now(); keep(); return push(); }
+  async function one(key) {
+    const [n, d] = key.split(' '), o = DOC[n], f = o.file(d);
+    for (let i = 0; i < 5; i++) {
+      const at = D.dirty[key], r = await get(f); let old = null; if (r) try { old = o.parse(r.text); } catch { }
+      const v = old === null ? o.mine(d) : o.join(old, o.mine(d)), t = o.text(v, d);
+      try { if (!r || r.text !== t) await put(f, t, r && r.sha, `工作台：${o.say}${d ? ' ' + d : ''}`); } catch (e) { if (e.code === 'conflict') { await new Promise(x => setTimeout(x, 300 + Math.random() * 700)); continue; } throw e; }
+      if (D.dirty[key] === at) { o.keep(v, d); delete D.dirty[key]; } keep(); return;
+    }
+    throw err('conflict');
+  }
+  let chain = Promise.resolve(), last = null; const left = () => Object.keys(D.dirty).length;
+  function push() { if (!c) return Promise.resolve(false); return chain = chain.then(async () => { last = null; for (const k of Object.keys(D.dirty)) try { await one(k); } catch (e) { last = e.code; break; } return !left(); }); }
+  // 从记录本读，和本机的合在一起
+  async function pull(day) {
+    const R = {}; await Promise.all([['trades'], ['money'], ['decide', day]].map(async ([n, d]) => { const r = await get(DOC[n].file(d)); if (r) try { DOC[n].keep(DOC[n].join(DOC[n].parse(r.text), DOC[n].mine(d)), d); } catch { R.broken = DOC[n].file(d); } }));
+    const [list, review, account, recaps] = await Promise.all([get(`list/${day}.json`), json(`review/${day}.json`), json('account.json'), names('recap')]); keep();
+    const newest = recaps.filter(f => /^\d{4}-\d\d-\d\d\.json$/.test(f)).sort().pop(); return { ...R, list: list ? list.text : D.lists[day] || null, review, account, recap: newest ? await json('recap/' + newest) : null };
+  }
+  async function open(t) {
+    t = t.trim(); if (!/^github_pat_\w{20,}$/.test(t)) throw err('shape'); const r = await api(`repos/${repo}`, {}, t); if (!r.private) throw err('public'); const old = c; c = { t, r: repo };
+    try { const f = await get('hold.txt'); await put('hold.txt', f && f.text || '\n', f && f.sha, '工作台：接上一台设备'); } catch (e) { c = old; throw e; }
+    shared = false; if (!write(KEY, c)) { c = old; throw err('store'); } D.dirty = { ...D.dirty, ...(D.trades.length ? { trades: 1 } : {}), ...(D.money.u ? { money: 1 } : {}) }; for (const d in D.decide) D.dirty['decide ' + d] = 1; keep();
+  }
+  const close = () => { write(KEY, null); c = null; shared = false; };
+  const keyUrl = `https://github.com/settings/personal-access-tokens/new?name=crypto-desk&description=${encodeURIComponent('选币工作台用，只能读写记录本')}&expires_in=366&contents=write`;
+  return { get on() { return !!c; }, get shared() { return shared; }, get data() { return D; }, get left() { return left(); }, get last() { return last; }, owner, base, repo, keyUrl, mark, push, pull, open, close, wire, get, json, put, read, write };
+})();

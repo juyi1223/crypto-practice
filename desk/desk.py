@@ -1,0 +1,267 @@
+"""选币工作台每天跑的程序。只读公开行情：不登录、不下单、碰不到钱。
+
+每天东京时间早上 9:05 以后运行：
+    python3 desk.py [手上的币的合约地址 …] [pot=小头现在的总额] [wallet=钱包地址]
+最后会印出两段：发给主人的话，和要存进记录本的名单。
+
+核对用：at=2026-12-31 只算到这天收盘；from=2026-01-01 列出这天以后大头的买卖日；btc=价格 手动补昨天的收盘价
+"""
+import concurrent.futures as cf, datetime as dt, hashlib, io, json, sys, time, urllib.request as ur, uuid, zipfile
+
+SITE = 'https://juyi1223.github.io/crypto-practice/desk/'
+WEB3 = 'https://web3.binance.com/bapi/defi/'
+RULES = {'v': '7', 'from': '2026-12-31',
+         'big': {'ma': 100, 'band': .02, 'peak': 124659, 'lows': [.4, .35, .3, .25, .2], 'lowsFrom': '2027-01-02'},
+         'small': {'switch': 50, 'high': 20, 'low': 5, 'volume': 1e5, 'share': .1, 'max': 5, 'double': 2, 'stop': .5},
+         'skip': ['USDC', 'USD1', 'U', 'USDF', 'XUSD', 'USDE', 'FRXUSD']}
+DAY = dt.timedelta(1)
+D = dt.date.fromisoformat
+CHAIN = {'56': 'BSC', '1': 'Ethereum', '8453': 'Base', 'CT_501': 'Solana', 'CT_784': 'Sui', '42161': 'Arbitrum', '146': 'Sonic', 'CT_195': 'TRON', '4663': 'Robinhood', '59144': 'Linea'}
+# 安全报告里的条目。RISK 是“风险”，有一条就不买；CAUTION 只是“提醒”。“Token Risk Warning” 每个币都有，不算
+SAY = {'Tax Modifiable': '开发者能随时加税', 'Mintable Detected': '能增发', 'Contract Upgradeable': '合约能改', 'On-Chain Token Trading May Be Paused': '能暂停交易',
+       'Low token liquidity': '池子小', 'Blacklist Restrictions Found': '能拉黑地址', 'Anti-Whale Mechanism Found': '限制单笔数量', 'Token Manual Unlock Detected': '有手动解锁',
+       'Bridge Irregularities Detected': '跨链桥有异常', 'Honeypot Risk Detected': '可能卖不掉', 'Sale Restriction Found': '限制卖出', 'Whitelist Restrictions Found': '有白名单'}
+
+
+class Stop(Exception):
+    """没算出来：说明原因，不猜数字。"""
+
+
+def raw(url, body=None, head=None, wait=15):
+    h = {'User-Agent': 'Mozilla/5.0', 'Accept-Encoding': 'identity', **(head or {})}
+    return ur.urlopen(ur.Request(url, data=body, headers=h), timeout=wait).read()
+
+
+def get(url, body=None, head=None, tries=4):
+    for k in range(tries):
+        try:
+            return json.loads(raw(url, body, head))
+        except Exception as e:
+            err = e
+            time.sleep(.4 * (k + 1))
+    raise Stop(f'读不到 {url.split("?")[0]}（{err}）')
+
+
+def rules():
+    try:
+        r = json.loads(raw(SITE + 'rules.json', wait=8))
+        return r if all(k in r for k in RULES) else RULES
+    except Exception:
+        return RULES
+
+
+# ---- 比特币收盘价 ----
+def btc(first, last):
+    """{日期: (最低, 收盘)}，只要已经收盘的。先用币安接口，不行就用币安官方存档，再不行用别的交易所补昨天。"""
+    now, K, src = int(time.time() * 1000), {}, '币安'
+    day = lambda ms: dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).date()
+    for h in ('https://data-api.binance.vision', 'https://api.binance.com'):
+        try:
+            K = {day(k[0]): (float(k[3]), float(k[4])) for k in json.loads(raw(h + '/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=1000')) if k[6] < now}
+            break
+        except Exception:
+            pass
+    need = [first + i * DAY for i in range((last - first).days + 1)]
+
+    def file(d):
+        for _ in range(3):
+            try:
+                z = zipfile.ZipFile(io.BytesIO(raw(f'https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/data/spot/daily/klines/BTCUSDT/1d/BTCUSDT-1d-{d}.zip')))
+                r = z.read(z.namelist()[0]).decode().strip().split('\n')[-1].split(',')
+                return d, (float(r[3]), float(r[4]))
+            except Exception:
+                time.sleep(.3)
+        return d, None
+    miss = [d for d in need if d not in K]
+    if miss:
+        with cf.ThreadPoolExecutor(24) as ex:
+            K.update({d: v for d, v in ex.map(file, miss) if v})
+    if last not in K:
+        for name, url, f in (
+                ('OKX', 'https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT&bar=1Dutc&limit=5', lambda j: {day(int(r[0])): (float(r[3]), float(r[4])) for r in j['data']}),
+                ('Kraken', 'https://api.kraken.com/0/public/OHLC?pair=XBTUSDT&interval=1440', lambda j: {day(r[0] * 1000): (float(r[3]), float(r[4])) for v in j['result'].values() if isinstance(v, list) for r in v}),
+                ('Coinbase', 'https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400', lambda j: {day(r[0] * 1000): (float(r[1]), float(r[4])) for r in j})):
+            try:
+                v = f(json.loads(raw(url))).get(last)
+                if v:
+                    K[last], src = v, name
+                    break
+            except Exception:
+                pass
+    return K, src
+
+
+def mean(K, d, n):
+    return sum(K[d - i * DAY][1] for i in range(n)) / n
+
+
+def big(K, R, first, last):
+    """大头的状态：从 first 起一天天走，高过均线一段就买，低过一段就卖。"""
+    b, on, ev, d = R['big'], False, [], first
+    while d <= last:
+        c, a = K[d][1], mean(K, d, b['ma'])
+        if not on and c > a * (1 + b['band']):
+            on = True
+            ev.append((d + DAY, '买', c))
+        elif on and c < a * (1 - b['band']):
+            on = False
+            ev.append((d + DAY, '卖', c))
+        d += DAY
+    c, a = K[last][1], mean(K, last, b['ma'])
+    new = bool(ev) and ev[-1][0] == last + DAY
+    sold = next((e for e in reversed(ev) if e[1] == '卖'), None)
+    peak = max([b['peak']] + [v[1] for k, v in K.items() if k <= last])
+    since = max(first, D(b['lowsFrom']), *([sold[0]] if sold else []))
+    lowest = min([K[k][0] for k in K if since <= k <= last] + [c])
+    lows = [] if on else [(peak * x, lowest <= peak * x) for x in b['lows'] if not sold or peak * x < sold[2]]
+    return {'on': on, 'events': ev, 'act': ev[-1][1] if new else '不动', 'close': c, 'ma': a, 'buy': a * (1 + b['band']), 'sell': a * (1 - b['band']), 'lows': lows}
+
+
+# ---- 钱包里的币 ----
+def coins(R, held=()):
+    held = {h.lower() for h in held}
+    mine = lambda x: x['contractAddress'].lower() in held or x['symbol'].lower() in held
+    L = [x for x in get(WEB3 + 'v1/public/wallet-direct/buw/wallet/cex/alpha/all/token/list')['data']
+         if not x.get('stockState') and not x.get('rwaInfo') and x['symbol'] not in R['skip']]
+    return L, [x for x in L if mine(x) or (not x.get('offline') and not x.get('fullyDelisted') and float(x['volume24h'] or 0) > R['small']['volume'] * .3)], mine
+
+
+def candles(x, n=30):
+    """[开盘时间, 开, 高, 低, 收, 成交额]，只要已经收盘的。"""
+    now = int(time.time() * 1000)
+    for q in ('USDT', 'USDC'):
+        r = get(WEB3 + f'v1/public/alpha-trade/klines?symbol={x["alphaId"]}{q}&interval=1d&limit={n}').get('data')
+        if r:
+            return [[int(k[0]), *map(float, k[1:5]), float(k[7])] for k in r if int(k[6]) < now]
+    return []
+
+
+def picks(x, k, R):
+    """一个币今天该不该买：收盘高过前 20 天的最高价，当天成交够大。"""
+    s = R['small']
+    if len(k) < s['high'] + 1 or x.get('offline'):
+        return None
+    z, hi = k[-1], max(r[2] for r in k[-s['high'] - 1:-1])
+    return (hi, min(r[3] for r in k[-s['low'] - 1:-1])) if z[4] > hi and z[5] >= s['volume'] else None
+
+
+def audit(x):
+    """币安的安全报告：(等级, 买卖税里大的那个, 风险条目, 提醒条目)。读不到时等级写“没查到”。"""
+    body = json.dumps({'binanceChainId': str(x['chainId']), 'contractAddress': x['contractAddress'], 'requestId': str(uuid.uuid4())}).encode()
+    try:
+        d = get(WEB3 + 'v1/public/wallet-direct/security/token/audit', body, {'Content-Type': 'application/json'}, 3).get('data') or {}
+    except Stop:
+        d = {}
+    if not d.get('hasResult'):
+        return '没查到', '', [], []
+    e, hit = d.get('extraInfo') or {}, [(i['riskType'], i['title']) for g in d.get('riskItems') or [] for i in g['details'] if i['isHit'] and i['title'] != 'Token Risk Warning']
+    tax = max([float(e[k]) for k in ('buyTax', 'sellTax') if e.get(k) not in (None, '')] or [0])
+    return d.get('riskLevelEnum') or '', f'{tax:g}', [SAY.get(t, t) for k, t in hit if k == 'RISK'], [SAY.get(t, t) for k, t in hit if k != 'RISK']
+
+
+def wallet(address, chains):
+    """钱包地址是公开的，用它只能看，不能动钱。返回 {(链, 合约): (符号, 数量)}。"""
+    out = {}
+    for c in chains:
+        for off in range(0, 2000, 500):
+            r = get(WEB3 + f'v3/public/wallet-direct/buw/wallet/address/pnl/active-position-list/ai?address={address}&chainId={c}&offset={off}', None, {'clienttype': 'web', 'clientversion': '1.2.0'})
+            rows = (r.get('data') or {}).get('list') or []
+            out.update({(c, x['contractAddress'].lower()): (x['symbol'], x['remainQty']) for x in rows})
+            if len(rows) < 500:
+                break
+    return out
+
+
+def g(x):
+    """价格写成普通小数，不写成 1.2e-06，网页和程序才对得上。"""
+    return f'{x:.15f}'.rstrip('0').rstrip('.') if abs(x) < 1e-4 else f'{x:.6g}' if x < 1e5 else f'{x:.0f}'
+
+
+def stamp(o):
+    """校验码：抄错一个数字，网页就看得出来。"""
+    rows = [','.join(r) for k in ('buy', 'hold', 'wallet') for r in o[k]]
+    return hashlib.sha256('|'.join([o[k] for k in ('day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules')] + rows).encode()).hexdigest()[:8]
+
+
+def usd(v):
+    return f'{v / 1e4:,.0f} 万美元' if v >= 1e4 else f'{v:,.0f} 美元'
+
+
+def main(argv):
+    A = dict(x.split('=', 1) for x in argv if '=' in x)
+    held = [x for x in argv if '=' not in x]
+    R, yday = rules(), dt.datetime.now(dt.timezone.utc).date() - DAY
+    last, first, pot = D(A['at']) if 'at' in A else yday, D(A.get('from', R['from'])), float(A.get('pot', 100))
+    b, s = R['big'], R['small']
+    start = min(first, last) - (b['ma'] - 1) * DAY
+    K, src = btc(start, last)
+    if 'btc' in A and last not in K:
+        K[last], src = (float(A['btc']),) * 2, '手填'
+    miss = [str(start + i * DAY) for i in range((last - start).days + 1) if start + i * DAY not in K]
+    if miss:
+        raise Stop(f'缺比特币收盘价 {"、".join(miss[:5])}。只缺昨天的话，查到价格后加 btc=价格 重跑')
+    B = big(K, R, first, last)
+    c, m50 = B['close'], mean(K, last, s['switch'])
+    sw = c > m50
+    print(f'比特币 {last} 收盘 {c:,.0f}（{src}）；{s["switch"]} 日均线 {m50:,.0f}；{b["ma"]} 日均线 {B["ma"]:,.0f}，买入线 {B["buy"]:,.0f}，卖出线 {B["sell"]:,.0f}')
+    if 'from' in A:
+        print('大头的买卖日：', '，'.join(f'{d} {x}' for d, x, _ in B['events']) or '没有')
+    if B['lows']:
+        print('大头的低买价位：', '，'.join(f'{p:,.0f}' + ('（已碰到）' if hit else '') for p, hit in B['lows']))
+    if last != yday:
+        return None
+    L, want, mine = coins(R, held)
+    with cf.ThreadPoolExecutor(20) as ex:
+        seen = list(zip(want, ex.map(candles, want)))
+    buy, hold, found = [], [], set()
+    for x, k in seen:
+        if mine(x) and len(k) > s['low']:
+            low = min(r[3] for r in k[-s['low'] - 1:-1])
+            found |= {x['symbol'].lower(), x['contractAddress'].lower()}
+            hold.append([x['symbol'], str(x['chainId']), x['contractAddress'], g(k[-1][4]), g(low), '卖' if k[-1][4] < low or not sw else '拿着'])
+        elif not mine(x):
+            p = picks(x, k, R)
+            if p:
+                buy.append((k[-1][5], x, k[-1][4], *p))
+    buy.sort(key=lambda r: -r[0])
+    with cf.ThreadPoolExecutor(8) as ex:
+        safe = list(ex.map(lambda r: audit(r[1]), buy))
+    W = {}
+    for key in ('wallet', 'sol'):
+        if A.get(key):
+            W.update(wallet(A[key], ['56', '1', '8453'] if key == 'wallet' else ['CT_501']))
+    own = {(str(x['chainId']), x['contractAddress'].lower()) for x in L}
+    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
+    o = {'v': 1, 'by': 'Grok Bot', 'at': f'{now:%Y-%m-%d %H:%M}', 'day': str(last + DAY), 'close': str(last), 'btc': f'{c:.2f}', 'ma50': f'{m50:.2f}', 'ma100': f'{B["ma"]:.2f}',
+         'switch': '开' if sw else '关', 'big': B['act'], 'seen': str(len(seen)), 'rules': R['v'],
+         'buy': [[x['symbol'], str(x['chainId']), x['contractAddress'], g(p), g(hi), g(low), f'{v:.0f}', a[0], a[1], '、'.join(a[2]), '、'.join(a[3])] for (v, x, p, hi, low), a in zip(buy, safe)],
+         'hold': hold, 'wallet': [[v[0], k[0], k[1], v[1]] for k, v in W.items() if k in own]}
+    o['sum'] = stamp(o)
+    # ---- 发给主人的话 ----
+    T, sell = [], [r[0] for r in hold if r[5] == '卖']
+    T.append({'买': '大头今天要买：撤掉没成交的低买单，把大头剩下的钱全部买成比特币，中午前做完。', '卖': '大头今天要卖：大头的比特币全部卖成 USDT，中午前做完。'}.get(B['act']) or
+             (f'大头不动，拿着比特币。' if B['on'] else f'大头不动，比特币收盘 {c:,.0f}，再涨 {B["buy"] / c - 1:.0%} 才到买入线 {B["buy"]:,.0f}。'))
+    if sell:
+        T.append(f'小头今天要卖：{"、".join(sell)}，中午前在钱包里全部卖成 USDT。')
+    names = '、'.join(r[1]['symbol'] for r in buy[:8]) + (f' 等 {len(buy)} 个' if len(buy) > 8 else '')
+    if sw:
+        room = s['max'] - len(hold) + len(sell)
+        T.append((f'小头开关开着，今天挑出 {len(buy)} 个：{names}。手上还能放 {room} 个，每个 {pot * s["share"]:.3g} USDT。先别买，到工作台审完再买。' if room > 0 else
+                  f'小头开关开着，今天挑出 {len(buy)} 个，不过手上已经有 {len(hold)} 个，满了，今天不买。') if buy else '小头开关开着，今天没有挑到币。')
+    else:
+        T.append(f'小头开关关着（比特币要收在 {m50:,.0f} 以上），今天不买。' + (f'名单只供核对：{names}。' if buy else ''))
+    lost = [h for h in held if h.lower() not in found]
+    if lost:
+        T.append(f'手上的 {"、".join(lost)} 在币安名单里没找到，请主人核对。')
+    print('\n==== 发给主人的话（原样发，不要改）====\n' + '\n'.join(T))
+    rows = lambda k: '[' + ','.join('\n  ' + json.dumps(r, ensure_ascii=False, separators=(',', ':')) for r in o[k]) + (']' if not o[k] else '\n ]')
+    text = '{\n ' + ',\n '.join(f'"{k}":' + (rows(k) if k in ('buy', 'hold', 'wallet') else json.dumps(v, ensure_ascii=False)) for k, v in o.items()) + '\n}\n'
+    print(f'\n==== 存进记录本：desk/list/{o["day"]}.json（原样存，一个字都不要改）====\n{text}')
+    return o
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except Stop as e:
+        sys.exit(f'今天没算出来：{e}')
