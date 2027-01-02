@@ -17,24 +17,36 @@ const Book = (() => {
   const names = async dir => { try { return (await api(`repos/${repo}/contents/${DIR}${dir}?ref=${BR}`)).filter(f => f.type === 'file').map(f => f.name); } catch (e) { if (e.code === 'missing') return []; throw e; } };
   const put = async (p, text, sha, message) => { try { await api(`repos/${repo}/contents/${DIR}${p}`, { method: 'PUT', body: JSON.stringify({ message, content: enc(text), branch: BR, ...(sha ? { sha } : {}) }) }); } catch (e) { throw e.code === 'missing' ? err('readonly', 404) : e; } };
 
-  // 每一样东西存在哪个文件、怎么合、怎么写成文字
+  // 开工还是停下，写在 hold.txt 那一行的最后：on=开始的时间，或者 off=停下的时间。两台设备都点过，听后点的
+  const workOf = t => { const m = /(?:^|\s)(on|off)=(\S+)/.exec(t || ''); return m ? { on: m[1] === 'on', at: m[2] } : null; }, later = (a, b) => !a || b && b.at > a.at ? b : a;
+  // 门铃：Claude 在记录本里挂着一张开着的合并请求。把它的分支删掉，请求自己就关了，Claude 几秒钟就醒。分支叫什么，写在 account.json 里
+  const door = () => `heads/${D.door}`, real = () => /^claude\/[\w.-]+$/.test(D.door || '');
+  async function ring() {
+    let ok = false; if (real() && Date.now() - D.bell.u < 36e5) try { await api(`repos/${repo}/git/refs/${door()}`, { method: 'DELETE' }); ok = true; } catch (e) { if (e.code === 'offline' || e.code === 'busy') throw e; }
+    const last = Math.max(D.rang || 0, D.other || 0); D.rang = ok ? Date.now() : Date.now() - last < 6e5 ? last : 0;  // 门铃不在，可是十分钟内有哪台设备按过：Claude 正在过来
+  }
+  // 门铃又挂上了，就是 Claude 来了
+  const hung = async () => { if (!real() || !D.rang) return false; try { await api(`repos/${repo}/git/ref/${door()}`); return true; } catch { return false; } };
+
+  // 每一样东西存在哪个文件、怎么合、怎么写成文字。done：存好以后再做什么
   const out = o => JSON.stringify(o, null, 1) + '\n', newer = (a, b) => (b && (b.u || 0) >= (a && a.u || 0) ? b : a) || {};
   const DOC = {
     trades: { file: () => 'trades.json', parse: t => JSON.parse(t).rows || [], join: (a, b) => Core.join(a, b), text: v => '{"v":1,"rows":[' + v.map(r => '\n' + JSON.stringify(r)).join(',') + '\n]}\n', mine: () => D.trades, keep: v => { D.trades = v; }, say: '买卖记录' },
     money: { file: () => 'money.json', parse: t => JSON.parse(t), join: (a, b) => (b.u || 0) >= (a.u || 0) ? { ...a, ...b } : { ...b, ...a }, text: out, mine: () => D.money, keep: v => { D.money = v; }, say: '金额和钱包地址' },
     decide: { file: d => `decide/${d}.json`, parse: t => JSON.parse(t).coins || {}, join: (a, b) => { const o = { ...a }; for (const k in b) o[k] = newer(a[k], b[k]); return o; }, text: (v, d) => out({ v: 1, day: d, by: '主人在网页上点的', coins: v }), mine: d => D.decide[d] || {}, keep: (v, d) => { D.decide[d] = v; }, say: '买不买' },
     list: { file: d => `list/${d}.json`, parse: t => t, join: (a, b) => b || a, text: v => v, mine: d => D.lists[d] || '', keep: (v, d) => { D.lists[d] = v; }, say: '贴进来的名单' },
-    hold: { file: () => 'hold.txt', parse: t => t, join: (a, b) => b, text: v => v, mine: () => holdLine(), keep: () => { }, say: '给 Grok Bot 的参数' } };
+    hold: { file: () => 'hold.txt', parse: t => t, join: a => { D.work = later(workOf(a), D.work); return holdLine(); }, text: v => v, mine: () => holdLine(), keep: v => { if (v && typeof v === 'object') D.work = v; }, say: '给 Grok Bot 的参数' },
+    bell: { file: () => 'bell.json', parse: t => JSON.parse(t), join: (a, b) => { if (a.u !== b.u) D.other = a.u; return newer(a, b); }, text: out, mine: () => D.bell || {}, keep: v => { D.bell = v; }, done: ring, say: '叫 Claude' } };
   let holdLine = () => '\n'; const wire = f => { holdLine = f; };
   const keep = () => write(DATA, D), id = (n, d) => d ? n + ' ' + d : n;
-  function mark(n, v, d) { DOC[n].keep(v, d); D.dirty[id(n, d)] = Date.now(); if (n === 'trades' || n === 'money') D.dirty.hold = Date.now(); keep(); return push(); }
+  function mark(n, v, d) { DOC[n].keep(v, d); delete D.dirty[id(n, d)]; D.dirty[id(n, d)] = Date.now(); if (n === 'trades' || n === 'money') D.dirty.hold = Date.now(); keep(); return push(); }
   async function one(key) {
     const [n, d] = key.split(' '), o = DOC[n], f = o.file(d);
     for (let i = 0; i < 5; i++) {
       const at = D.dirty[key], r = await get(f); let old = null; if (r) try { old = o.parse(r.text); } catch { }
       const v = old === null ? o.mine(d) : o.join(old, o.mine(d)), t = o.text(v, d);
       try { if (!r || r.text !== t) await put(f, t, r && r.sha, `工作台：${o.say}${d ? ' ' + d : ''}`); } catch (e) { if (e.code === 'conflict') { await new Promise(x => setTimeout(x, 300 + Math.random() * 700)); continue; } throw e; }
-      if (D.dirty[key] === at) { o.keep(v, d); delete D.dirty[key]; } keep(); return;
+      if (o.done) await o.done(); if (D.dirty[key] === at) { o.keep(v, d); delete D.dirty[key]; } keep(); return;
     }
     throw err('conflict');
   }
@@ -43,8 +55,9 @@ const Book = (() => {
   // 从记录本读，和本机的合在一起
   async function pull(day) {
     const R = {}; await Promise.all([['trades'], ['money'], ['decide', day]].map(async ([n, d]) => { const r = await get(DOC[n].file(d)); if (r) try { DOC[n].keep(DOC[n].join(DOC[n].parse(r.text), DOC[n].mine(d)), d); } catch { R.broken = DOC[n].file(d); } }));
-    const [list, review, account, recaps] = await Promise.all([get(`list/${day}.json`), json(`review/${day}.json`), json('account.json'), names('recap')]); keep();
-    const newest = recaps.filter(f => /^\d{4}-\d\d-\d\d\.json$/.test(f)).sort().pop(); return { ...R, list: list ? list.text : D.lists[day] || null, review, account, recap: newest ? await json('recap/' + newest) : null };
+    const [list, review, account, recaps, hold, live] = await Promise.all([get(`list/${day}.json`), json(`review/${day}.json`), json('account.json'), names('recap'), get('hold.txt'), get('live.json')]);
+    D.work = later(workOf(hold && hold.text), D.work) || null; if (account) D.door = account.bell || ''; const here = await hung(); keep();
+    const newest = recaps.filter(f => /^\d{4}-\d\d-\d\d\.json$/.test(f)).sort().pop(); return { ...R, list: list ? list.text : D.lists[day] || null, review, account, live: live && live.text, here, recap: newest ? await json('recap/' + newest) : null };
   }
   // 别的设备上审过的日子，看“记录”时才去读
   async function history() { if (!c) return; const miss = (await names('decide')).map(f => f.slice(0, -5)).filter(d => /^\d{4}-\d\d-\d\d$/.test(d) && !D.decide[d]).sort().slice(-60); await Net.pool(miss, 6, async d => { const r = await get(`decide/${d}.json`); if (r) try { D.decide[d] = DOC.decide.parse(r.text); } catch { } }); keep(); return miss.length; }

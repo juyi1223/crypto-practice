@@ -4,9 +4,13 @@
     python3 desk.py [手上的币的合约地址 …] [pot=小头现在的总额] [wallet=钱包地址]
 最后会印出两段：发给主人的话，和要存进记录本的名单。
 
+主人点了“开工”以后，每 15 分钟运行：
+    python3 desk.py watch [和上面一样的参数] on=开工的时间
+它假装现在就收盘，照一样的规则算一遍，最后印出“接下来做”。没有 on= 就是停下了。
+
 核对用：at=2026-12-31 只算到这天收盘；from=2026-01-01 列出这天以后大头的买卖日；btc=价格 手动补昨天的收盘价
 """
-import concurrent.futures as cf, datetime as dt, hashlib, io, json, sys, time, urllib.request as ur, uuid, zipfile
+import concurrent.futures as cf, datetime as dt, hashlib, io, json, pathlib, sys, time, urllib.request as ur, uuid, zipfile
 
 SITE = 'https://juyi1223.github.io/crypto-practice/desk/'
 WEB3 = 'https://web3.binance.com/bapi/defi/'
@@ -51,13 +55,14 @@ def rules():
 
 
 # ---- 比特币收盘价 ----
-def btc(first, last):
-    """{日期: (最低, 收盘)}，只要已经收盘的。先用币安接口，不行就用币安官方存档，再不行用别的交易所补昨天。"""
+def btc(first, last, live=False):
+    """{日期: (最低, 收盘)}，只要已经收盘的。先用币安接口，不行就用币安官方存档，再不行用别的交易所补最近两天。
+    live：连今天还没收盘的也要，“收盘”就是现在的价格。"""
     now, K, src = int(time.time() * 1000), {}, '币安'
     day = lambda ms: dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).date()
     for h in ('https://data-api.binance.vision', 'https://api.binance.com'):
         try:
-            K = {day(k[0]): (float(k[3]), float(k[4])) for k in json.loads(raw(h + '/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=1000')) if k[6] < now}
+            K = {day(k[0]): (float(k[3]), float(k[4])) for k in json.loads(raw(h + '/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=1000')) if live or k[6] < now}
             break
         except Exception:
             pass
@@ -72,27 +77,39 @@ def btc(first, last):
             except Exception:
                 time.sleep(.3)
         return d, None
-    miss = [d for d in need if d not in K]
+    miss = [d for d in need if d not in K and d < day(now)]
     if miss:
         with cf.ThreadPoolExecutor(24) as ex:
             K.update({d: v for d, v in ex.map(file, miss) if v})
-    if last not in K:
+    late = need[-2:] if live else [last]
+    if any(d not in K for d in late):
         for name, url, f in (
-                ('OKX', 'https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT&bar=1Dutc&limit=5', lambda j: {day(int(r[0])): (float(r[3]), float(r[4])) for r in j['data']}),
+                ('OKX', f'https://www.okx.com/api/v5/market/{"" if live else "history-"}candles?instId=BTC-USDT&bar=1Dutc&limit=5', lambda j: {day(int(r[0])): (float(r[3]), float(r[4])) for r in j['data']}),
                 ('Kraken', 'https://api.kraken.com/0/public/OHLC?pair=XBTUSDT&interval=1440', lambda j: {day(r[0] * 1000): (float(r[3]), float(r[4])) for v in j['result'].values() if isinstance(v, list) for r in v}),
                 ('Coinbase', 'https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400', lambda j: {day(r[0] * 1000): (float(r[1]), float(r[4])) for r in j})):
             try:
-                v = f(json.loads(raw(url))).get(last)
-                if v:
-                    K[last], src = v, name
+                v = f(json.loads(raw(url)))
+                if all(d in K or d in v for d in late):
+                    K, src = {**{d: v[d] for d in late if d in v}, **K}, name
                     break
             except Exception:
                 pass
+    if live and last not in K:  # 都连不上，就用币安钱包里比特币（BSC 上的 BTCB）现在的价格，差不到千分之一
+        try:
+            v = float(get(WEB3 + 'v4/public/wallet-direct/buw/wallet/market/token/dynamic/info/ai?chainId=56&contractAddress=0x7130d2a12b9bcbfae4f2634d864a1ee1ce3ead9c', tries=2)['data']['price'])
+            K[last], src = (v, v), '币安钱包'
+        except (Stop, KeyError, TypeError, ValueError):
+            pass
     return K, src
 
 
 def mean(K, d, n):
     return sum(K[d - i * DAY][1] for i in range(n)) / n
+
+
+def need(K, last, R):
+    """下一次收盘要高过多少，小头的开关才开。收盘价自己也算进均线，拆开以后正好等于前 49 天的平均。"""
+    return mean(K, last, R['small']['switch'] - 1)
 
 
 def big(K, R, first, last):
@@ -127,8 +144,8 @@ def coins(R, held=()):
     return L, [x for x in L if mine(x) or not x.get('offline') and not x.get('fullyDelisted')], mine
 
 
-def candles(x, n=30):
-    """[开盘时间, 开, 高, 低, 收, 成交额]，只要已经收盘的。"""
+def candles(x, n=30, live=False):
+    """[开盘时间, 开, 高, 低, 收, 成交额]，只要已经收盘的。live：连今天还没收盘的也要。"""
     now = int(time.time() * 1000)
     for q in ('USDT', 'USDC'):
         for i in range(5):
@@ -139,7 +156,7 @@ def candles(x, n=30):
         else:
             raise Stop('币安行情太忙，过几分钟再跑一次')
         if j.get('data'):
-            return [[int(k[0]), *map(float, k[1:5]), float(k[7])] for k in j['data'] if int(k[6]) < now]
+            return [[int(k[0]), *map(float, k[1:5]), float(k[7])] for k in j['data'] if live or int(k[6]) < now]
     return []
 
 
@@ -201,10 +218,21 @@ def g(x):
     return f'{x:.15f}'.rstrip('0').rstrip('.') if abs(x) < 1e-4 else f'{x:.6g}' if x < 1e5 else f'{x:.0f}'
 
 
-def stamp(o):
+LIST = ('day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules', 'read'), ('buy', 'hold', 'wallet')  # 名单里的数字，和一行行的币
+LIVE = ('at', 'on', 'day', 'btc', 'line', 'switch', 'big', 'seen', 'rules'), ('rows', 'note')
+
+
+def stamp(o, kind=LIST):
     """校验码：抄错一个数字，网页就看得出来。"""
-    rows = [','.join(r) for k in ('buy', 'hold', 'wallet') for r in o[k]]
-    return hashlib.sha256('|'.join([o[k] for k in ('day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules', 'read')] + rows).encode()).hexdigest()[:8]
+    rows = [','.join(r) for k in kind[1] for r in o[k]]
+    return hashlib.sha256('|'.join([o[k] for k in kind[0]] + rows).encode()).hexdigest()[:8]
+
+
+def write(o, kind=LIST):
+    """写成要存的文字：一个币一行，好读也好核对。"""
+    o['sum'] = stamp(o, kind)
+    rows = lambda k: '[' + ','.join('\n  ' + json.dumps(r, ensure_ascii=False, separators=(',', ':')) for r in o[k]) + (']' if not o[k] else '\n ]')
+    return '{\n ' + ',\n '.join(f'"{k}":' + (rows(k) if k in kind[1] else json.dumps(v, ensure_ascii=False)) for k, v in o.items()) + '\n}\n'
 
 
 def usd(v):
@@ -259,7 +287,7 @@ def main(argv):
          'switch': '开' if sw else '关', 'big': B['act'], 'seen': str(len(seen)), 'rules': R['v'], 'read': read,
          'buy': [[x['symbol'], str(x['chainId']), x['contractAddress'], g(p), g(hi), g(low), f'{v:.0f}', a[0], a[1], '、'.join(a[2]), '、'.join(a[3])] for (v, x, p, hi, low), a in zip(buy, safe)],
          'hold': hold, 'wallet': W}
-    o['sum'] = stamp(o)
+    text = write(o)
     # ---- 发给主人的话 ----
     T, sell = [], [r[0] for r in hold if r[5] == '卖']
     T.append({'买': '大头今天要买：撤掉没成交的低买单，把大头剩下的钱全部买成比特币，中午前做完。', '卖': '大头今天要卖：大头的比特币全部卖成 USDT，中午前做完。'}.get(B['act']) or
@@ -272,7 +300,7 @@ def main(argv):
         T.append((f'小头开关开着，今天挑出 {len(buy)} 个：{names}。手上还能放 {room} 个，每个 {pot * s["share"]:.3g} USDT。先别买，到工作台审完再买。' if room > 0 else
                   f'小头开关开着，今天挑出 {len(buy)} 个，不过手上已经有 {len(hold)} 个，满了，今天不买。') if buy else '小头开关开着，今天没有挑到币。')
     else:
-        T.append(f'小头开关关着（比特币要收在 {m50:,.0f} 以上），今天不买。' + (f'名单只供核对：{names}。' if buy else ''))
+        T.append(f'小头开关关着（比特币要收在 {need(K, last, R):,.0f} 以上），今天不买。' + (f'名单只供核对：{names}。' if buy else ''))
     if old:
         T.append(f'{"、".join(old)} 被币安下架，没有新价格了，所以也要卖。')
     lost = [h for h in held if h.lower() not in found]
@@ -281,14 +309,94 @@ def main(argv):
     if blind:
         T.append('钱包这次没读到，不影响名单。')
     print('\n==== 发给主人的话（原样发，不要改）====\n' + '\n'.join(T))
-    rows = lambda k: '[' + ','.join('\n  ' + json.dumps(r, ensure_ascii=False, separators=(',', ':')) for r in o[k]) + (']' if not o[k] else '\n ]')
-    text = '{\n ' + ',\n '.join(f'"{k}":' + (rows(k) if k in ('buy', 'hold', 'wallet') else json.dumps(v, ensure_ascii=False)) for k, v in o.items()) + '\n}\n'
     print(f'\n==== 存进记录本：desk/list/{o["day"]}.json（原样存，一个字都不要改）====\n{text}')
+    return o
+
+
+# ---- 看盘 ---- 主人点了“开工”以后，每 15 分钟看一次
+def look(A, held, R, now):
+    """假装现在就收盘，照一样的规则算一遍。返回 (要存的, 现在的情况 [(记号, 一句话)], 照现在的价会上明天名单的币)。"""
+    s, day, first = R['small'], now.date(), D(R['from'])
+    yday, start = day - DAY, min(first, day - DAY) - (R['big']['ma'] - 1) * DAY
+    K, _ = btc(start, day, True)
+    if any(start + i * DAY not in K for i in range((day - start).days + 1)):
+        raise Stop('缺比特币的价格')
+    B, old = big(K, R, min(first, yday), day), big(K, R, min(first, yday), yday)
+    c, line, opened = B['close'], need(K, yday, R), int(dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc).timestamp() * 1000)
+    sw, was = c > line, old['close'] > mean(K, yday, s['switch'])
+    L, want, mine = coins(R, held)
+    with cf.ThreadPoolExecutor(20) as ex:
+        seen = [(x, k) for x, k in zip(want, ex.map(lambda x: candles(x, live=True), want)) if k]
+    have, hot, T, wait = [], [], [], '早上 9 点收盘还在'
+    if sw != was:
+        T.append((f'开关{sw}', f'比特币到 {c:,.0f} 了，站上了小头的开关线 {line:,.0f}。{wait}上面，小头才能买。' if sw else f'比特币到 {c:,.0f} 了，掉到小头的开关线 {line:,.0f} 下面。{wait}下面，小头就不能买' + ('，手上的也要全卖。' if held else '。')))
+    if B['act'] != '不动':
+        T.append((f'大头{B["act"]}', f'比特币到 {c:,.0f} 了，高过大头的买入线 {B["buy"]:,.0f}。{wait}上面，大头就要买。' if B['act'] == '买' else f'比特币到 {c:,.0f} 了，低过大头的卖出线 {B["sell"]:,.0f}。{wait}下面，大头就要卖。'))
+    T += [(f'低买{p:.0f}', f'比特币今天碰到低买价 {p:,.0f}。去币安看看，那张买单成交没有。') for p, hit in B['lows'] if hit and (p, True) not in old['lows']]
+    for x, k in seen:
+        z, row = k[-1], [x['symbol'], str(x['chainId']), x['contractAddress'], g(k[-1][4])]
+        if mine(x):
+            low = min([r[3] for r in k[-s['low'] - 1:-1]] or [0])
+            sell = z[0] == opened and z[4] < low
+            have.append(['卖' if sell else '拿着', *row, g(low), f'{z[5]:.0f}'])
+            T += [(f'卖{row[2]}', f'{row[0]} 现在 {row[3]}，跌破卖出线 {g(low)} 了。{wait}下面，就要卖。')] if sell else []
+        elif z[0] == opened:
+            p = picks(x, k, R)
+            hot += [['买', *row, g(p[0]), f'{z[5]:.0f}']] if p else []
+    hot.sort(key=lambda r: -float(r[6]))
+    return {'v': 1, 'by': 'Grok Bot', 'at': f'{now + dt.timedelta(hours=9):%Y-%m-%d %H:%M}', 'on': A['on'], 'day': str(day), 'btc': f'{c:.2f}', 'line': f'{line:.2f}', 'switch': '开' if sw else '关',
+            'big': B['act'], 'seen': str(len(seen)), 'rules': R['v'], 'rows': have + hot, 'note': [[t] for _, t in T]}, T, hot
+
+
+def watch(argv):
+    """看一次，印出“接下来做”。说过的不再说：说过什么记在电脑里，换一天或者重新开工就清掉。"""
+    A, held, now = dict(x.split('=', 1) for x in argv if '=' in x), [x for x in argv if '=' not in x], dt.datetime.now(dt.timezone.utc)
+    todo, keep = lambda *t: print('\n==== 接下来做，一条一条照做 ====\n' + '\n'.join(t)), '1. “看盘”任务要开着，每 15 分钟一次。现在暂停着的话，把它打开。'
+    if 'on' not in A:
+        return todo('主人点了“停下”。把“看盘”任务暂停，已经暂停就不用动。什么都不用存，一个字都不要发给主人。')
+    R = rules()
+    try:
+        o, T, hot = look(A, held, R, now)
+    except Stop as e:
+        return todo(keep, f'2. 这次没读到行情（{e}）。什么都不用存，一个字都不要发给主人，等下一次。')
+    home = next((p for p in (pathlib.Path('/workspace'), pathlib.Path.home()) if p.is_dir()), pathlib.Path('.'))
+    try:
+        old = json.loads((home / 'desk-watch.json').read_text())
+    except Exception:
+        old = {}
+    try:
+        hours = (now - dt.datetime.fromisoformat(A['on'].replace('Z', '+00:00'))).total_seconds() / 3600
+    except ValueError:
+        hours = 0
+    same = old.get('on') == A['on']
+    told = {k for k in old.get('told', []) if old.get('day') == o['day'] or k[0] == '久'} if same else set()
+    sw = o['switch'] == '开'
+    names = lambda L: '、'.join(r[1] for r in L[:8]) + (f' 等 {len(L)} 个' if len(L) > 8 else '')
+    say, new = [], [r for r in hot if '买' + r[3] not in told]
+    if not same and (old or hours < .4):  # 刚开工，先报一声。没有以前的记录、又不是刚开工，多半是电脑重装了，不吵主人
+        say.append(f'开工了。以后每 15 分钟看一次，有新情况才说话。现在比特币 {float(o["btc"]):,.0f}，照这个价收盘，小头' + ('能买' if sw else '还不能买') + (f'，会上明天名单的有 {len(hot)} 个：{names(hot)}。' if hot else '，也没有币会上明天的名单。'))
+    elif new and sw:
+        say.append(f'{names(new)} 冲过 {R["small"]["high"]} 天最高价了。早上 9 点收盘还在上面，才会上名单，先别买。')
+    if hours >= 12:
+        T.append((f'久{hours // 12:.0f}', f'已经看了 {hours // 12 * 12:.0f} 个小时。不用看了就到工作台点“停下”，看盘会一直用每周的额度。'))
+    say += [t for k, t in T if k not in told]
+    told |= {k for k, _ in T} | ({'买' + r[3] for r in hot} if sw else set())
+    text = write(o, LIVE)
+    try:
+        (home / 'desk-watch.json').write_text(json.dumps({'on': A['on'], 'day': o['day'], 'told': sorted(told)}, ensure_ascii=False))
+        (home / 'live.json').write_text(text)
+        where = f'程序也把它存成了文件 {home / "live.json"}，直接用这个文件也行。'
+    except OSError:
+        where = ''
+    if say:
+        print('\n==== 发给主人的话（原样发，不要改）====\n' + f'看盘 {o["at"][11:]}\n' + '\n'.join(say))
+    print(f'\n==== 存进记录本：desk/live.json（原样存，一个字都不要改）====\n{text}')
+    todo(keep, f'2. 把上面那段 JSON 原样存进记录本的 desk/live.json，盖掉旧的。{where}', '3. 把“发给主人的话”原样发给主人，别的不用说。' if say else '3. 这次没有新情况，一个字都不要发给主人。')
     return o
 
 
 if __name__ == '__main__':
     try:
-        main(sys.argv[1:])
+        watch(sys.argv[2:]) if sys.argv[1:2] == ['watch'] else main(sys.argv[1:])
     except Stop as e:
         sys.exit(f'今天没算出来：{e}')

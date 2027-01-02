@@ -17,10 +17,11 @@ const Core = (() => {
     const peak = Math.max(b.peak, ...days.map(d => K[d][1])), since = [first, b.lowsFrom, sold ? sold[0] : ''].sort().pop(), lowest = Math.min(c, ...days.filter(d => d >= since).map(d => K[d][0]));
     return { on, events: ev, act: fresh ? ev[ev.length - 1][1] : '不动', close: c, ma: a, buy: a * (1 + b.band), sell: a * (1 - b.band), lows: on ? [] : b.lows.map(x => peak * x).filter(p => !sold || p < sold[2]).map(p => ({ p, hit: lowest <= p })) };
   }
-  const sw = (K, R, last) => { const ma = mean(K, last, R.small.switch), c = K[last][1]; return { on: c > ma, close: c, ma }; };
+  // need：下一次收盘要高过多少才算开。收盘价自己也算进均线，拆开以后正好等于前 49 天的平均
+  const sw = (K, R, last) => { const ma = mean(K, last, R.small.switch), c = K[last][1]; return { on: c > ma, close: c, ma, need: mean(K, last, R.small.switch - 1) }; };
 
   // 一个币的日线 k = [[时间, 开, 高, 低, 收, 成交额], …]，最后一根是刚收盘的
-  const lowLine = (k, R) => Math.min(...k.slice(-R.small.low - 1, -1).map(r => r[3]));
+  const lowLine = (k, R) => Math.min(...k.slice(-R.small.low - 1, -1).map(r => r[3])), nextLow = (k, R) => Math.min(...k.slice(-R.small.low).map(r => r[3]));
   function pick(k, R) {
     const s = R.small; if (k.length < s.high + 1) return null; const z = k[k.length - 1], hi = Math.max(...k.slice(-s.high - 1, -1).map(r => r[2]));
     return z[4] > hi && z[5] >= s.volume ? { p: z[4], hi, low: lowLine(k, R), vol: z[5] } : null;
@@ -33,11 +34,12 @@ const Core = (() => {
   const wanted = (L, R) => usable(L, R).filter(x => !x.offline && !x.fullyDelisted);
 
   // Grok Bot 交来的名单：每一行都是文字，校验码对不上就是抄错了
-  const ROWS = ['buy', 'hold', 'wallet'], HEAD = ['day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules', 'read'];
-  async function stamp(o) {
-    const t = [...HEAD.map(k => String(o[k] ?? '')), ...ROWS.flatMap(k => (o[k] || []).map(r => r.join(',')))].join('|');
+  const LIST = [['day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules', 'read'], ['buy', 'hold', 'wallet']], LIVE = [['at', 'on', 'day', 'btc', 'line', 'switch', 'big', 'seen', 'rules'], ['rows', 'note']];
+  async function stamp(o, [head, lists] = LIST) {
+    const t = [...head.map(k => String(o[k] ?? '')), ...lists.flatMap(k => (o[k] || []).map(r => r.join(',')))].join('|');
     return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)))].map(x => x.toString(16).padStart(2, '0')).join('').slice(0, 8);
   }
+  const fits = (o, [, lists]) => o.v === 1 && /^\d{4}-\d\d-\d\d$/.test(o.day) && lists.every(k => Array.isArray(o[k]) && o[k].every(r => Array.isArray(r) && r.every(x => typeof x === 'string')));
   // 从一整段消息里找出名单。返回 {list} 或 {err}
   async function readList(text) {
     const t = String(text || '').replace(/[\u201c\u201d\uff02]/g, '"').replace(/\u00a0/g, ' '); let o = null;
@@ -45,9 +47,10 @@ const Core = (() => {
       let n = 0, q = false; for (let j = i; j < t.length; j++) { const c = t[j]; if (q) { if (c === '\\') j++; else if (c === '"') q = false; continue; } if (c === '"') q = true; else if (c === '{') n++; else if (c === '}' && !--n) { try { const x = JSON.parse(t.slice(i, j + 1)); if (x && x.day && x.buy) o = x; } catch { } break; } }
     }
     if (!o) return { err: 'none' };
-    const ok = o.v === 1 && /^\d{4}-\d\d-\d\d$/.test(o.day) && ROWS.every(k => Array.isArray(o[k]) && o[k].every(r => Array.isArray(r) && r.every(x => typeof x === 'string')));
-    if (!ok) return { err: 'shape' }; return await stamp(o) === o.sum ? { list: o } : { err: 'sum', list: o };
+    if (!fits(o, LIST)) return { err: 'shape' }; return await stamp(o) === o.sum ? { list: o } : { err: 'sum', list: o };
   }
+  // 开工以后它每 15 分钟看一次，只留最新的一份。抄错了就当没看到，等下一次
+  async function readLive(text) { let o; try { o = JSON.parse(text); } catch { return null; } return o && fits(o, LIVE) && await stamp(o, LIVE) === o.sum ? o : null; }
   const key = (chain, a) => chain + ':' + (String(chain).startsWith('CT_') ? a : a.toLowerCase());
   const coin = r => ({ s: r[0], c: r[1], a: r[2], k: key(r[1], r[2]), p: +r[3], hi: +r[4], low: +r[5], vol: +r[6], level: r[7], tax: r[8], risk: r[9] ? r[9].split('、') : [], warn: r[10] ? r[10].split('、') : [] });
 
@@ -102,6 +105,6 @@ const Core = (() => {
   const qty = x => x >= 1000 ? num(x) : x >= 1 ? String(+x.toFixed(2)) : String(+Number(x).toPrecision(3));
   const date = d => { const [y, m, n] = d.split('-').map(Number); return { y, m, n, md: `${m} 月 ${n} 日`, full: `${y} 年 ${m} 月 ${n} 日` }; };
   const pct = (x, n = 0) => (x > 0 ? '+' : x < 0 ? '−' : '') + num(Math.abs(x) * 100, n) + '%';
-  return { iso, plus, clock, mean, gaps, big, sw, pick, lowLine, mustSell, dueDay, usable, wanted, stamp, readList, key, coin, merge, stopBy, book, settle, bigBook, join, num, price, money, u, qty, date, pct };
+  return { iso, plus, clock, mean, gaps, big, sw, pick, lowLine, nextLow, mustSell, dueDay, usable, wanted, LIVE, stamp, readList, readLive, key, coin, merge, stopBy, book, settle, bigBook, join, num, price, money, u, qty, date, pct };
 })();
 if (typeof module !== 'undefined') module.exports = Core;
