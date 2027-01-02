@@ -123,7 +123,8 @@ def coins(R, held=()):
     mine = lambda x: x['contractAddress'].lower() in held or x['symbol'].lower() in held
     L = [x for x in get(WEB3 + 'v1/public/wallet-direct/buw/wallet/cex/alpha/all/token/list')['data']
          if not x.get('stockState') and not x.get('rwaInfo') and x['symbol'] not in R['skip']]
-    return L, [x for x in L if mine(x) or (not x.get('offline') and not x.get('fullyDelisted') and float(x['volume24h'] or 0) > R['small']['volume'] * .3)], mine
+    # 每个能买卖的币都看一遍。列表里的 24 小时成交额和日线的对不上，拿它先筛会漏币
+    return L, [x for x in L if mine(x) or not x.get('offline') and not x.get('fullyDelisted')], mine
 
 
 def candles(x, n=30):
