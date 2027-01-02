@@ -38,6 +38,8 @@ const Book = (() => {
     decide: { file: d => `decide/${d}.json`, parse: t => JSON.parse(t).coins || {}, join: (a, b) => { const o = { ...a }; for (const k in b) o[k] = newer(a[k], b[k]); return o; }, text: (v, d) => out({ v: 1, day: d, by: '主人在网页上点的', coins: v }), mine: d => D.decide[d] || {}, keep: (v, d) => { D.decide[d] = v; }, say: '买不买' },
     list: { file: d => `list/${d}.json`, parse: t => t, join: (a, b) => b || a, text: v => v, mine: d => D.lists[d] || '', keep: (v, d) => { D.lists[d] = v; }, say: '贴进来的名单' },
     hold: { file: () => 'hold.txt', parse: t => t, join: a => { D.work = later(workOf(a), D.work); return holdLine(); }, text: v => v, mine: () => holdLine(), keep: v => { if (v && typeof v === 'object') D.work = v; }, say: '给 Grok Bot 的参数' },
+    // 自动买卖的开关。网页只能停下、重新打开，别的都照原来的
+    auto: { file: () => 'auto.json', parse: t => JSON.parse(t), join: (a, b) => (b.u || 0) >= (a.u || 0) ? { ...a, on: b.on, u: b.u } : a, text: out, mine: () => D.auto || {}, keep: v => { D.auto = v; }, say: '自动买卖' },
     bell: { file: () => 'bell.json', parse: t => JSON.parse(t), join: (a, b) => { if (a.u !== b.u) D.other = a.u; return newer(a, b); }, text: out, mine: () => D.bell || {}, keep: v => { D.bell = v; }, done: ring, say: '叫 Claude' } };
   let holdLine = () => '\n'; const wire = f => { holdLine = f; };
   const keep = () => write(DATA, D), id = (n, d) => d ? n + ' ' + d : n;
@@ -57,8 +59,9 @@ const Book = (() => {
   // 从记录本读，和本机的合在一起
   async function pull(day) {
     const R = {}; try { tip = await head(); } catch (e) { if (e.code !== 'missing') throw e; } await Promise.all([['trades'], ['money'], ['decide', day]].map(async ([n, d]) => { const r = await get(DOC[n].file(d)); if (r) try { DOC[n].keep(DOC[n].join(DOC[n].parse(r.text), DOC[n].mine(d)), d); } catch { R.broken = DOC[n].file(d); } }));
-    const [list, review, account, recaps, hold, live, bell, bot] = await Promise.all([get(`list/${day}.json`), json(`review/${day}.json`), json('account.json'), names('recap'), get('hold.txt'), get('live.json'), json('bell.json'), json('grok.json')]);
+    const [list, review, account, recaps, hold, live, bell, bot, auto, ran] = await Promise.all([get(`list/${day}.json`), json(`review/${day}.json`), json('account.json'), names('recap'), get('hold.txt'), get('live.json'), json('bell.json'), json('grok.json'), json('auto.json'), json('auto-log.json')]);
     D.work = later(workOf(hold && hold.text), D.work) || null; if (bell && bell.u > (D.bell ? D.bell.u : 0)) { D.bell = bell; D.rang = bell.u; }  // 别的设备叫的，这里也看得到走到哪一步
+    D.auto = auto && !auto.broken ? 'auto' in D.dirty ? DOC.auto.join(auto, D.auto) : auto : null; if (!ran || !ran.broken) D.ran = ran;  // 程序自己的账只读不写
     if (account) { D.door = account.bell || ''; D.ask = account.ask || ''; } const here = await hung(); keep();
     const newest = recaps.filter(f => /^\d{4}-\d\d-\d\d\.json$/.test(f)).sort().pop(); return { ...R, list: list ? list.text : D.lists[day] || null, review, account, bot, live: live && live.text, here, recap: newest ? await json('recap/' + newest) : null };
   }

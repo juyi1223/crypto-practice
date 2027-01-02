@@ -9,8 +9,9 @@ Grok Bot 每次只运行这一条：每天早上 9:05 一次，主人点“开�
     python3 desk.py [手上的币的合约地址 …] [pot=小头现在的总额] [wallet=钱包地址]     每天的名单
     python3 desk.py watch [和上面一样的参数] on=开工的时间 [bell=门铃的号码]           假装现在就收盘，照一样的规则看一次
 
-连小钱包（币安官方的 Agentic Wallet）。这一版只登录、看设置、问价，没有买卖，也没有转账：
+连小钱包（币安官方的 Agentic Wallet）：
     python3 desk.py wallet repo=主人/记录本 [code=主人发来的 6 位码]
+主人同意以后，go 会用小钱包里的 USDT 照规则自己买卖，见下面“自动买卖”那一段。程序里没有转账。
 
 核对用：at=2026-12-31 只算到这天收盘；from=2026-01-01 列出这天以后大头的买卖日；btc=价格 手动补昨天的收盘价
 """
@@ -321,7 +322,9 @@ def daily(A, held):
     if sell:
         T.append(f'小头今天要卖：{"、".join(sell)}，中午前全部卖成 USDT。')
     names = '、'.join(r[1]['symbol'] for r in buy[:8]) + (f' 等 {len(buy)} 个' if len(buy) > 8 else '')
-    if sw:
+    if sw and 'auto' in A:
+        T.append('小头开关开着，' + ('等 Claude 查完，程序自己买。' if buy else '今天没有挑到币。'))
+    elif sw:
         room = s['max'] - len(hold) + len(sell)
         T.append((f'小头开关开着，今天挑出 {len(buy)} 个：{names}。手上还能放 {room} 个，每个 {pot * s["share"]:.3g} USDT。先别买，到工作台审完再买。' if room > 0 else
                   f'小头开关开着，今天挑出 {len(buy)} 个，不过手上已经有 {len(hold)} 个，满了，今天不买。') if buy else '小头开关开着，今天没有挑到币。')
@@ -448,6 +451,17 @@ def good(t, kind):
         return None
 
 
+def peek(repo, S, name):
+    """和 read 一样，没变过的不重复下载。没有这个文件就是空的。"""
+    F = S.setdefault('files', {})
+    c, t, tag = read(repo, name, F.get(name, ('', ''))[0])
+    if c == 200:
+        F[name] = tag, t
+    elif c != 304:
+        F.pop(name, None)
+    return F.get(name, ('', ''))[1]
+
+
 def save(repo, name, text, say):
     """别人刚好也在存的时候会撞上，重新读一下再存。"""
     for k in range(6):
@@ -473,7 +487,7 @@ def ring(repo):
         gh(f'repos/{repo}/git/refs/heads/{door}', 'DELETE')
 
 
-# ---- 小钱包 ---- 币安官方的 Agentic Wallet，用官方的命令行工具 baw。这一版只登录、看设置、看余额、问价：没有买卖，也没有转账
+# ---- 小钱包 ---- 币安官方的 Agentic Wallet，用官方的命令行工具 baw。只用它的登录、看设置、看余额、问价、换币、看订单，没有转账
 TOOL, FROZEN, NODE, KIT = '@binance/agentic-wallet@1.13.3', '2026-12-20', 'v22.24.0', {}
 USDT = '0x55d398326f99059fF775485246999027B3197955'  # BSC 链上的 USDT
 OUT = 'NOT_LOGGED_IN', 'SESSION_EXPIRED'
@@ -551,9 +565,14 @@ def price(c, a):
     return v
 
 
+def top(W=()):
+    """BSC 链上成交最多的那个币，问价和试买卖都用它。W 里已经有的不算。"""
+    return max((x for x in coins(rules())[1] if str(x['chainId']) == '56' and x['contractAddress'].lower() not in W), key=lambda x: float(x.get('volume24h') or 0))
+
+
 def asked():
-    """拿 10 USDT 问一次价，只问不买。挑成交最多的那个币，看官方工具给的价和市场差多少。"""
-    x = max((x for x in coins(rules())[1] if str(x['chainId']) == '56'), key=lambda x: float(x.get('volume24h') or 0))
+    """拿 10 USDT 问一次价，只问不买，看官方工具给的价和市场差多少。"""
+    x = top()
     q = baw('market-order', 'quote', '--binanceChainId', '56', '--fromTokenQty', '10', '--fromToken', USDT, '--toToken', x['contractAddress'])
     return 1 - float(q['toCoinAmount']) * price('56', x['contractAddress']) / 10
 
@@ -563,7 +582,7 @@ def facts(now):
     c, B = baw('wallet', 'settings'), baw('wallet', 'balance', '--binanceChainId', '56')
     has = lambda f: round(sum(float(x['balance']) for x in B if f(x)), 6)
     return {'at': f'{now + dt.timedelta(hours=9):%Y-%m-%d %H:%M}', 'usdt': has(lambda x: x['address'].lower() == USDT.lower()), 'bnb': has(lambda x: x['symbol'] == 'BNB'), 'limit': float(c.get('dailyLimit') or 0), 'all': bool(c.get('tradeAllTokens')),
-            'dev': bool((c.get('devMode') or {}).get('enabled')), 'odd': c.get('abnormalTxnHandling'), 'until': c.get('signInMaxTime') or '', 'idle': c.get('inactiveSignOutTime') or ''}
+            'dev': bool((c.get('devMode') or {}).get('enabled')), 'odd': c.get('abnormalTxnHandling'), 'until': c.get('signInMaxTime') or '', 'idle': c.get('inactiveSignOutTime') or '', 'has': [[x['symbol'], x['address'], x['balance']] for x in B[:20]]}
 
 
 def wrong(f, now):
@@ -573,14 +592,41 @@ def wrong(f, now):
         ([f'“最大登录时长”太短，{f["until"][:10]} 就要重新连，改成最长的'] if short else []) + (['把开发者模式关掉'] if f['dev'] else [])
 
 
-def log(repo, say, **more):
-    """把小钱包的样子记进记录本，只改说到的那几样。"""
+def ledger(repo, S=None):
+    """程序自己的账，和小钱包的样子。电脑上、记录本里各有一份，用写得更晚的，免得网上的还没更新，就把买过的又买一次。返回 (账, 网上的是不是旧的)。"""
+    L, mine = [], den() / 'log.json'
+    for text in (peek(repo, {} if S is None else S, 'auto-log.json'), mine.read_text() if mine.exists() else ''):
+        try:
+            L.append(json.loads(text or '{}'))
+        except ValueError:
+            L.append({})
+    o = max(L, key=lambda o: o.get('n', 0))
+    return {'v': 1, 'n': 0, **o}, o.get('n', 0) > L[0].get('n', 0)
+
+
+def keep(repo, o, say, must=True):
+    """先写在电脑上，再存进记录本。must=False：记录本一时连不上也接着做，电脑上那份已经记住了。
+    电脑上那份比手里的新，就是有另一个也在动，马上停手。"""
+    mine, new = den() / 'log.json', den() / 'log.new'
+    with contextlib.suppress(OSError, ValueError):
+        if json.loads(mine.read_text()).get('n', 0) > o['n']:
+            raise Stop('账本刚被另一个程序改过')
+    o['n'] += 1
+    text = json.dumps(o, ensure_ascii=False, indent=1) + '\n'
+    new.write_text(text)
+    new.replace(mine)
     try:
-        o = json.loads(read(repo, 'auto-log.json')[1] or '{}')
-    except ValueError:
-        o = {}
+        save(repo, 'auto-log.json', text, f'Grok Bot：{say}')
+    except Stop:
+        if must:
+            raise
+
+
+def log(repo, say, **more):
+    """把小钱包的样子记下来，只改说到的那几样。"""
+    o, _ = ledger(repo)
     o['wallet'] = {**o.get('wallet', {}), **more}
-    save(repo, 'auto-log.json', json.dumps({'v': 1, **o}, ensure_ascii=False, indent=1) + '\n', f'Grok Bot：{say}')
+    keep(repo, o, say)
 
 
 def link(argv):
@@ -639,13 +685,13 @@ def link(argv):
         (f'问价也通了，和市场价差 {abs(f["off"]):.1%}。' if f['off'] is not None else f'问价没问成：{tried}。' if f['usdt'] >= 10 else '里面还没有钱，问不了价，以后再试。') + '先不用往里放钱。')
 
 
-def mind(repo, now):
+def mind(repo, now, sure):
     """每天碰一下小钱包：两天没人用，币安会让它退出登录。退出了就告诉主人，只说一次。"""
     on = home() / 'desk-wallet' / 'linked'
     if not on.exists():
         return []
     try:
-        log(repo, '小钱包还连着', err='', **facts(now))
+        log(repo, '小钱包还连着', err='', lock=sure, **facts(now))
     except Refused as e:
         if e.name in OUT:
             on.unlink()
@@ -655,6 +701,333 @@ def mind(repo, now):
     except (Stop, KeyError, TypeError, ValueError):
         pass
     return []
+
+
+# ---- 自动买卖 ---- 主人同意以后，记录本的 auto.json 写着 on，才会动。先卖，再买，一天一次，照早上 9 点的收盘价，规则都在 rules.json
+NOON, WAIT, NEAR, FAR = 3, 75, .03, .1  # 世界时 3 点是东京中午，到了就不买；交完名单最多在前台等多少秒；买的时候比市场贵 3% 就不买；卖的时候差到一成就先不卖
+MAYBE = 'NETWORK_ERROR', 'REQUEST_TIMEOUT', 'SERVICE_UNAVAILABLE', 'DNS_RESOLVE_FAILED', 'SSL_ERROR', 'UNKNOWN_ERROR', 'UNKNOWN', ''  # 这几种错，不知道单子发出去没有
+
+
+def pocket(o, start):
+    """程序自己的账：(还有多少现钱, 手上的币)。从放进来的本金算起，主人多放的钱不算，也不动。一个币一次买，卖就全卖。"""
+    cash, H = start - (o.get('out') or {}).get('usdt', 0), {}
+    for r in o['rows']:
+        if r['part'] == '小头':
+            k = f'{r["c"]}:{r["a"].lower()}'
+            cash += r['usdt'] * (1 if r['side'] == '卖' else -1)
+            if r['side'] == '买':
+                H[k] = r
+            elif not r.get('some'):
+                H.pop(k, None)
+    return cash, H
+
+
+def owned():
+    """小钱包里有什么：{合约地址: (多少个, 单价)}。个数要原样留着，卖的时候一位都不能多。没有价格的币也要列出来。"""
+    W = {x['address'].lower(): (x['balance'], float(x.get('price') or 0)) for x in baw('wallet', 'balance', '--binanceChainId', '56', '--hideLowValue', 'false')}
+    if not W:
+        raise Stop('小钱包的余额是空的')
+    return W
+
+
+def fuel(W):
+    """付手续费的 BNB 还值多少美元。BNB 没有合约地址，写成空的、全是 0 或者全是 e。"""
+    return sum(float(n) * p for a, (n, p) in W.items() if not a.strip('0xe'))
+
+
+def over(o, why='', net=False, **got):
+    """o['now'] 那一笔有结果了：成了记进 rows，没成记进 miss。net 是一时连不上、单子没发出去，过一会儿再试就行。"""
+    r = {k: v for k, v in o.pop('now').items() if k not in ('ask', 'n', 'q', 'key', 'no')}
+    if why:
+        o['miss'] = o.get('miss', [])[-99:] + [{**r, 'why': why, **({'net': True} if net else {})}]
+    else:
+        o['rows'].append({**r, **got})
+    return not why
+
+
+def pair(r):
+    a, b = (USDT, r['a']) if r['side'] == '买' else (r['a'], USDT)
+    return '--binanceChainId', '56', '--fromToken', a, '--toToken', b
+
+
+def fails(o, side, day, a):
+    """这个币今天没成几次。连不上的只算三分之一次，别因为断网几分钟就放弃一天。"""
+    return sum(.34 if m.get('net') else 1 for m in o.get('miss', []) if m['day'] == day and m['side'] == side and m['a'].lower() == a.lower())
+
+
+def swap(o, r, n, near, note):
+    """换一次，r 是要记的那一行，n 是付出去多少。先记在 o['now'] 再动手：断在中间，下次照币安的订单记录补上，不会换两次。
+    返回 True 成了，False 没成，None 还不知道。"""
+    o['now'], buy = r, r['side'] == '买'
+    slip = 3 if buy else (3, 6, 10)[min(2, int(fails(o, '卖', r['day'], r['a'])))]  # 最多让价百分之几。该卖的卖不掉，就一次比一次放宽
+    try:
+        r['px'] = r['px'] or price('56', r['a'])
+        q = float(baw('market-order', 'quote', *pair(r), '--fromTokenQty', n)['toCoinAmount'])
+    except (Stop, KeyError, TypeError, ValueError) as e:
+        return over(o, f'问不到价：{e}', net=not isinstance(e, Refused) or e.name in MAYBE)
+    r['off'] = round(1 - (q * r['px'] / float(n) if buy else q / (float(n) * r['px'])), 4)
+    if not r['off'] <= near:
+        return over(o, f'比市场差 {r["off"]:.1%}')
+    r.update(n=n, q=q, ask=int(time.time() * 1000), key=uuid.uuid4().hex[:8])
+    note(f'正在{r["side"]} {r["s"]}')
+    if json.loads((den() / 'log.json').read_text()).get('now', {}).get('key') != r['key']:
+        raise Stop('另一个程序也在动，这次不动')
+    try:
+        r['order'] = baw('market-order', 'swap', *pair(r), '--fromTokenQty', n, '--slippage', slip)['orderId']
+    except Refused as e:
+        if e.more.get('orderId'):  # 有单号，就是已经收下了，在等确认
+            r['order'] = e.more['orderId']
+        elif e.name not in MAYBE:
+            r['no'] = str(e)
+    except (Stop, KeyError, TypeError):
+        pass
+    done = settle(o, 45)
+    if done is None:  # 单号也留着，下次照它查
+        note(f'{r["s"]} 还没有结果')
+    return done
+
+
+def settle(o, wait=0):
+    """o['now'] 那一笔到底成了没有，照币安自己的订单记录。返回 True 成了，False 没成，None 还不知道。"""
+    r, end, done = o['now'], time.time() + wait, {x.get('order') for x in o['rows'] + o.get('miss', [])}
+    buy, old = r['side'] == '买', lambda: time.time() * 1000 - r['ask'] > 180e3
+    while True:
+        try:  # 没拿到单号，就找这几分钟里一样的单子，已经记过的不算
+            L = [x for x in baw('market-order', 'list', *(('--orderId', r['order']) if r.get('order') else (*pair(r), '--startTime', r['ask'] - 300000)))['list'] if x['orderId'] not in done]
+        except Refused as e:
+            if e.name in OUT:
+                raise
+            L = None
+        except (Stop, KeyError, TypeError):
+            L = None
+        m = next((x for x in L or [] if x['status'] != 'FAILED'), (L or [None])[0])
+        if m:
+            r['order'] = m['orderId']
+        if m and m['status'] == 'FINISHED':
+            back = sum(float(x['amount']) for x in m.get('refund') or [] if (x.get('tokenAddress') or '').lower() == pair(r)[3].lower())
+            paid, got = float(r['n']) - back, float(m.get('toTokenActualQty') or r['q'])
+            got = got if .5 < got / r['q'] < 2 else r['q']  # 和问价时差太多，是它写的单位不一样，照问价时的数记
+            return over(o, qty=got if buy else paid, usdt=round(paid if buy else got, 6))
+        if m and m['status'] == 'FAILED':
+            return over(o, '链上没成交')
+        if L == [] and r.get('no') and time.time() * 1000 - r['ask'] > 8e3:  # 它说不行，订单记录里也一直没有，才算没成
+            return over(o, r['no'])
+        if L == [] and old():  # 三分钟了，订单记录里还没有。最后看一眼钱包里的个数变了没有
+            had = float(owned().get(r['a'].lower(), ('0',))[0])
+            if buy and had >= r['q'] * .5 or not buy and had <= float(r['n']) * .5:
+                return over(o, qty=had if buy else float(r['n']), usdt=round(float(r['n']) if buy else r['q'], 6))
+            return over(o, '没发出去')
+        if time.time() >= end:
+            return None
+        time.sleep(3)
+
+
+def sentence(o, day):
+    """今天自动买卖了什么，给主人的话。什么都没动就没有话。"""
+    T, L = o['days'][day], [r for r in o['rows'] if r['day'] == day and r['part'] == '小头']
+    buy, sell, names = [r for r in L if r['side'] == '买'], [r for r in L if r['side'] == '卖' and not r.get('lost')], lambda X: '、'.join(r['s'] for r in X)
+    return [f'{r["s"]} {r["why"]}。' for r in L if r.get('lost')] + ([f'程序卖了 {names(sell)}，收回 {sum(r["usdt"] for r in sell):.2f} USDT。'] if sell else []) + ([f'程序买了 {names(buy)}，每个 {buy[0]["usdt"]:.4g} USDT。'] if buy else []) + \
+        ([f'{"、".join(T["stuck"])} 没卖掉，请打开币安 App 的 Agentic Wallet，自己卖成 USDT。'] if T.get('stuck') else []) + \
+        ([f'小头翻倍了。照规则抽回本金：在 Agentic Wallet 里点“发送”，把 {o["out"]["usdt"]:g} USDT 转回你的币安账户。'] if (o.get('out') or {}).get('day') == day else []) + \
+        (['小头只剩一半了，照规则停下，不再买新的。'] if o.get('half') == day else []) + (['付手续费的 BNB 快用完了，往小钱包里补 1 美元的。'] if T.get('gas') else [])
+
+
+def auto(repo, S, now):
+    """自动买卖走一步。卖不等人；买要等 Claude 查完，到了中午就不买了。返回给主人的话。
+    S['wait']：还在等。S['later']：到那时候再试。S['auto']：哪一天的已经做完。S['idle']：关着的时候隔一分钟才问一次。"""
+    if time.time() < S.get('idle', 0):
+        return []
+    day, hm = str(now.date()), lambda: f'{dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=9):%H:%M:%S}'
+    C = json.loads(peek(repo, S, 'auto.json') or '{}')
+    t, on = C.get('try') or {}, bool(C.get('on')) and C['from'] <= day and (now.hour, now.minute) >= (0, 3) and S.get('auto') != day
+    if not on and S.get('tried') == t.get('id'):
+        S.update(wait=False, idle=time.time() + 60)
+        return []
+    o, old = ledger(repo, S)
+    o.setdefault('rows', [])
+    note = lambda say: keep(repo, o, f'自动买卖 {day}，{say}', must=False)
+    row = lambda side, r, px, part='小头', **more: {'id': f'{now:%Y-%m-%dT%H:%M:%S} {side} {r[0]}', 'at': f'{now:%Y-%m-%dT%H:%M:%S.000Z}', 'day': day, 'side': side, 'part': part, 's': r[0], 'c': r[1], 'a': r[2], 'qty': 0, 'usdt': 0, 'px': px, 'src': '程序', **more}
+
+    def wait(later=0):
+        S.update(wait=True, later=time.time() + later)
+        return []
+    if o.get('now'):  # 上一笔还不知道成没成，先别动别的
+        if settle(o) is None:
+            return wait()
+        note('上一笔有结果了')
+    if S.get('tried') != t.get('id'):
+        return tryout(t, S, o, row, note)
+    if not on:
+        return []
+    o['days'] = dict(sorted(o.get('days', {}).items())[-90:])
+    T = o['days'].setdefault(day, {})
+    if 'buy' in T:  # 今天的做完了。自己在等的时候，是后台的那个先做完的，也说一声
+        if old:
+            keep(repo, o, f'自动买卖 {day}，补存')
+        say = sentence(o, day) if S.get('wait') else []
+        S.update(wait=False, auto=day)
+        return say
+    N, V = good(peek(repo, S, f'list/{day}.json'), LIST), json.loads(peek(repo, S, f'review/{day}.json') or '{}')
+    sw, yes = (N or V).get('switch'), V.get('auto')
+    if not sw or 'sell' in T and not yes and now.hour < NOON and C.get('buy') is not False:  # 名单还没来，或者该卖的卖完了，在等 Claude
+        return wait()
+    if V.get('switch') not in (None, sw):  # 程序算的和 Claude 重算的不一样，就不买，也不因为开关去卖
+        sw = '对不上'
+    R, W = rules(), owned()
+    s, (cash, H) = R['small'], pocket(o, C['usdt'])
+    have = lambda a: W.get(a.lower(), ('0', 0))[0]
+
+    def live(a, px):  # 现在的价。读不到就用钱包里写的，再不行用上一次知道的
+        try:
+            return price('56', a)
+        except Stop:
+            return W.get(a.lower(), ('0', 0))[1] or px
+    if 'sell' not in T:
+        shut, left, px = int(dt.datetime(now.year, now.month, now.day, tzinfo=dt.timezone.utc).timestamp() * 1000) - 86400000, 0, {}
+        every = [x for x in coins(R, [r['a'] for r in H.values()])[1] if str(x['chainId']) == '56'] if H else []
+        by, new = {x['contractAddress'].lower(): x for x in every}, lambda k: bool(k) and k[-1][0] == shut
+        for k, r in list(H.items()):
+            q = candles(by[r['a'].lower()]) if r['a'].lower() in by else []
+            px[k] = q[-1][4] if q else W.get(r['a'].lower(), ('0', 0))[1] or r['px']
+            if not float(have(r['a'])):  # 不在小钱包里了，是主人自己卖的或者转走的。过一分钟再看一次还是没有，才照现在的价记上
+                if k in T.get('gone', []):
+                    p = live(r['a'], px[k])
+                    o['rows'].append({**row('卖', (r['s'], r['c'], r['a']), p, why=f'不在小钱包里了，当作你自己卖的，照现价记 {r["qty"] * p:.2f} USDT。不是你动的，就告诉 Claude', lost=True), 'qty': r['qty'], 'usdt': round(r['qty'] * p, 6)})
+                else:
+                    T['gone'] = [*T.get('gone', []), k]
+                    left += 1
+                continue
+            why = '开关关了' if sw == '关' else '' if new(q) and q[-1][4] >= min(z[3] for z in q[-s['low'] - 1:-1]) else '跌破卖出线' if new(q) else '被币安下架'
+            if not why:
+                continue
+            if why == '被币安下架' and ((now.hour, now.minute) < (0, 15) or not new(candles(max(every, key=lambda x: float(x.get('volume24h') or 0))))):
+                left += 1  # 也许只是新价格还没出来：过了一刻钟，别的币都有了，只有它没有，才算下架
+                continue
+            if fails(o, '卖', day, r['a']) >= 3:
+                if float(have(r['a'])) * live(r['a'], px[k]) < 1:
+                    o['rows'].append({**row('卖', (r['s'], r['c'], r['a']), px[k], why='跌到不值 1 美元，也卖不掉，当作亏完了', lost=True), 'qty': r['qty']})
+                else:
+                    T['stuck'] = sorted({*T.get('stuck', []), r['s']})
+                continue
+            done = swap(o, row('卖', (r['s'], r['c'], r['a']), live(r['a'], px[k]), why=why), have(r['a']), FAR, note)
+            if done is None:
+                return wait()
+            left += not done
+        if left:
+            note('还有没卖掉的')
+            return wait(60)
+        T.update(sell=hm(), px=px)
+        (cash, H), W = pocket(o, C['usdt']), owned()
+    worth = lambda: cash + sum(float(have(r['a'])) * T['px'].get(k, r['px']) for k, r in H.items())  # 照早上 9 点的收盘价算
+    if not o.get('out') and worth() >= s['double'] * C['usdt']:  # 第一次翻倍：凑出本金，留着给主人转走。现钱不够，就每个币各卖一点
+        lack = C['usdt'] - min(cash, float(have(USDT)))
+        if lack > 0:
+            P = {k: live(r['a'], T['px'].get(k, r['px'])) for k, r in H.items()}
+            part = min(1, lack / (sum(float(have(r['a'])) * P[k] for k, r in H.items()) * .97))
+            for k, r in H.items():
+                if fails(o, '卖', day, r['a']) < 3 and swap(o, row('卖', (r['s'], r['c'], r['a']), P[k], why='翻倍了，抽回本金', **({} if part == 1 else {'some': True})), have(r['a']) if part == 1 else f'{float(have(r["a"])) * part:.6f}', FAR, note) is None:
+                    return wait()
+            (cash, H), W = pocket(o, C['usdt']), owned()
+        got = min(C['usdt'], int(min(cash, float(have(USDT))) * 100) / 100)
+        if got >= .95 * C['usdt']:  # 没凑够就先不算，明天再凑
+            o['out'] = {'day': day, 'usdt': got}
+            cash, H = pocket(o, C['usdt'])
+    if not o.get('half') and worth() <= C['usdt'] * s['stop']:
+        o['half'] = day
+    can = [r for r in N['buy'] if r[1] == '56'] if N else None
+    why = '过了中午，没买' if now.hour >= NOON else '开关关着' if sw == '关' else '开关和 Claude 算的对不上' if sw != '开' else '只剩一半，停了' if o.get('half') else '主人说先不买' if C.get('buy') is False else f'已经有 {len(H)} 个，满了' if len(H) >= s['max'] else '没有币创新高' if can == [] else ''
+    if not why and (can is None or not yes):
+        note('该卖的看完了，等 Claude')
+        return wait()
+    if not why:
+        real = float(have(USDT))
+        each, again = min(round(max(1, worth() * s['share']), 1), int(min(cash, real) * 10) / 10), False
+        for r in can:
+            k = f'56:{r[2].lower()}'
+            if len(H) >= s['max'] or each < 1:
+                break
+            if k in H or k not in yes['ok'] or float(have(r[2])) * float(r[3]) >= 1:  # 钱包里已经有，又不是程序买的，就不碰
+                continue
+            while fails(o, '买', day, r[2]) < 3:
+                done = swap(o, row('买', r, 0, close=float(r[3])), f'{each:g}', NEAR, note)
+                if done is None:
+                    return wait()
+                if done:
+                    H[k], T['px'][k] = o['rows'][-1], o['rows'][-1]['px']
+                    cash, real = cash - each, real - each
+                    each = min(each, int(min(cash, real) * 10) / 10)
+                    break
+                if o['miss'][-1].get('net'):
+                    again = True
+                    break
+                time.sleep(3)
+        if again:
+            note('有的一时问不到价')
+            return wait(60)
+        why = '' if any(r['day'] == day and r['side'] == '买' and r['part'] == '小头' for r in o['rows']) else '现钱用完了' if each < 1 else '没有能买的'
+        T['ok'], W = yes['at'], owned()
+    T.update(buy=hm(), pot=round(worth(), 2), **({'why': why} if why else {}), **({'gas': True} if fuel(W) < .3 else {}))
+    S['wait'] = True  # 存不进记录本，就过一分钟再存，那时候再告诉主人
+    keep(repo, o, f'自动买卖 {day}，做完了')
+    S.update(wait=False, auto=day)
+    return sentence(o, day)
+
+
+def tryout(t, S, o, row, note):
+    """真买卖试一次：买进成交最多的那个币，马上全部卖掉。主人同意了，auto.json 里才会写 try。钱还没转进来就等着，不算没成。"""
+    mine = [r for r in o['rows'] if r.get('try') == t['id']]
+    miss = [m for m in o.get('miss', []) if m.get('try') == t['id']]
+    if len(mine) < 2 and sum(.34 if m.get('net') else 1 for m in miss) < 3:
+        W = owned()
+        if mine:
+            r, n, side, near, px = (mine[0]['s'], '56', mine[0]['a']), W[mine[0]['a'].lower()][0], '卖', FAR, 0
+        else:
+            has, gas = float(W.get(USDT.lower(), ('0',))[0]), fuel(W)
+            n = f'{min(t["usdt"], int(has * 10) / 10):g}'
+            if float(n) < 5 or gas < .3:
+                S.update(wait=False, idle=time.time() + 60)
+                if has + gas < .1 or S.get('poor'):
+                    return []
+                S['poor'] = True
+                return [f'试买卖还差一点：小钱包里现在有 {has:.2f} USDT 和 {gas:.2f} 美元的 BNB。要 {t["usdt"]:g} USDT 左右，还要 1 美元的 BNB 付手续费。补上以后，再点一次“开工”。']
+            x = top(W)
+            r, side, near, px = (x['symbol'], '56', x['contractAddress']), '买', NEAR, 0
+        S['wait'] = True
+        if swap(o, row(side, r, px, '试买卖', bnb=round(fuel(W), 4), **{'try': t['id']}), n, near, note):
+            return tryout(t, S, o, row, note)
+        if o.get('miss') and o['miss'][-1].get('net') and not o.get('now'):
+            S['later'] = time.time() + 60
+        note('试买卖还没做完')
+        return []
+    S.update(tried=t['id'], wait=False)
+    if (o.get('said') or {}).get('id') == t['id']:
+        return []
+    if len(mine) == 2:
+        a, b, f = mine[0]['usdt'], mine[1]['usdt'], mine[0]['bnb'] - fuel(owned())
+        say = f'真买卖试过了：花 {a:g} USDT 买进 {mine[0]["s"]}，马上全部卖掉，拿回 {b:.2f}，一来一回花掉 {a - b:.2f} USDT' + (f'，手续费另外用了 {f:.2f} 美元的 BNB。' if f >= .005 else '。')
+    else:
+        say = f'试买卖没做成：{miss[-1]["why"]}。' + (f'{mine[0]["s"]} 还在小钱包里，可以在币安 App 的 Agentic Wallet 里自己卖掉。' if mine else '钱没有动。')
+    o['said'] = {'id': t['id'], 'day': str(dt.datetime.now(dt.timezone.utc).date()), 'say': say}  # Claude 那边也照这句话告诉主人
+    note('试买卖做完了')
+    return [say]
+
+
+def trade(repo, S, now):
+    """自动买卖走一步。它出了错不能耽误名单：记下来，过一分钟再试。"""
+    if time.time() < S.get('later', 0):
+        return []
+    try:
+        say = auto(repo, S, now)
+        if say:  # 买了、卖了，或者要主人动手：叫 Claude 来看一眼
+            with contextlib.suppress(Stop):
+                ring(repo)
+        return say
+    except Shut:
+        raise
+    except (Stop, ValueError, KeyError, TypeError, IndexError, OSError) as e:
+        S['later'] = time.time() + 60
+        print(f'自动买卖没做成，一分钟后再试：{type(e).__name__} {e}', flush=True)
+        return []
 
 
 def step(repo, S):
@@ -669,8 +1042,9 @@ def step(repo, S):
     # 今天的名单还没交，就先交。9 点收盘以后等 3 分钟，价格才定得下来
     if S.get('day') != day and (now.hour, now.minute) >= (0, 3):
         if not good(read(repo, f'list/{day}.json')[1], LIST):
+            C = json.loads(peek(repo, S, 'auto.json') or '{}')
             with contextlib.redirect_stdout(io.StringIO()):
-                _, text, say = daily(A, held)
+                _, text, say = daily({**A, 'auto': '1'} if C.get('on') and C['from'] <= day else A, held)
             save(repo, f'list/{day}.json', text, f'Grok Bot：名单 {day}')
             call = True
         S['day'] = day
@@ -704,21 +1078,25 @@ def home():
 
 @contextlib.contextmanager
 def alone():
-    """一台电脑上一次只让一个在做，免得两边交一样的。等不到也照做，多交一次不要紧。"""
+    """一台电脑上一次只让一个在做，免得两边交一样的。给出 True 就是真的只有自己；等不到也照做，多交一次名单不要紧，只是不能买卖。"""
     try:
         import fcntl
         f = open(home() / 'desk.lock', 'w')
     except (ImportError, OSError):
-        yield
+        yield False
         return
     with f:
+        sure = False
         for _ in range(80):
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                sure = True
                 break
-            except OSError:
+            except BlockingIOError:
                 time.sleep(.5)
-        yield
+            except OSError:  # 这个文件夹不能上锁
+                break
+        yield sure
 
 
 def go(argv):
@@ -731,22 +1109,27 @@ def go(argv):
     try:
         if not re.fullmatch(r'github_pat_\w{20,}', k):
             raise Shut('DESK_KEY 不像钥匙，要以 github_pat_ 开头' if k else '程序没有拿到 DESK_KEY')
-        with alone():
-            say, err = [], ''
+        with alone() as sure:
+            say, err, S = [], '', {}
             try:
-                say = step(repo, {})
+                say = step(repo, S)
             except Shut:
                 raise
             except Stop as e:
                 err = str(e)
             here(repo, err)
-            say = say + mind(repo, dt.datetime.now(dt.timezone.utc))
+            say = say + mind(repo, dt.datetime.now(dt.timezone.utc), sure) + (trade(repo, S, dt.datetime.now(dt.timezone.utc)) if sure else [])
     except Shut as e:
         bell = f' bell={A["bell"]}' if A.get('bell') else ''
         return todo(f'钥匙没用上（{e}）。这次改用你的 GitHub 连接器，读仓库 {repo} 的 desk/hold.txt，里面只有一行，是运行程序要带的参数。',
                     f'这次是每天的任务，就运行 python3 desk.py，后面带上那一行，把印出来的 JSON 原样存进它写的文件名，分支是 main。这次是开工，就运行 python3 desk.py watch{bell}，后面带上那一行，照它印的做。',
                     f'把程序印的“发给主人的话”原样发给主人，最后加一句：钥匙没用上，{e}。')
     leave(repo)  # 这次没算出来，后台的那个过一会儿会再试
+    end = time.time() + WAIT
+    while S.get('wait') and time.time() < end:  # 等 Claude 查完再买。等不到，后台的那个接着等
+        time.sleep(5)
+        with alone() as sure:
+            say = say + (trade(repo, S, dt.datetime.now(dt.timezone.utc)) if sure else [])
     if err:
         raise Stop(err)
     print('\n==== 发给主人的话（原样发，不要改，别的不用说）====\n' + '\n'.join(say) if say else '都做好了，没有新的事。到此为止，一个字都不要发给主人。')
@@ -778,8 +1161,12 @@ def stay(argv):
     (A, _), S, bad, end = words(argv), {}, 0, time.time() + 36 * 3600
     while time.time() < end and (home() / 'desk-stay.txt').read_text() == A['id']:
         try:
-            with alone():
-                step(A['repo'], S)
+            with alone() as sure:
+                try:
+                    step(A['repo'], S)
+                finally:  # 名单没算出来，该卖的也要卖
+                    if sure:
+                        trade(A['repo'], S, dt.datetime.now(dt.timezone.utc))
             bad = 0
         except Shut as e:
             return print(f'停了：{e}', flush=True)
