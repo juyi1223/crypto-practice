@@ -63,27 +63,45 @@ function result({ d, close, K, src, list, ks, held, lost = [], seen }) {
 async function pull() { if (!Book.on) { S.sync = 'off'; return paint(); } const had = !!review(), was = called(); S.sync = 'wait'; paint(); try { S.got = { ...await Book.pull(Core.clock().day) }; if (S.asked && !had && review() || COMING.includes(was) && called() === 'done') toast(`Claude ${Book.data.bell && Book.data.bell.want === '复盘' ? '复盘' : '评估'}完了`); S.got.live = S.got.live ? await Core.readLive(S.got.live) : null; const L = S.got.list && await Core.readList(S.got.list); S.got.listErr = L && L.err; S.got.list = L && L.list || null; takeWallet(); await Book.push(); S.sync = Book.left ? 'left' : 'ok'; S.why = Book.last; } catch (e) { S.sync = 'bad'; S.why = e.code; } paint(); }
 const WHY = { offline: '没连上网，等一下会自动再试', key: '钥匙过期或者被作废了，去设置里换一把', readonly: '这把钥匙不能写记录本，去设置里换一把', missing: '找不到记录本，钥匙可能没选对仓库', busy: 'GitHub 说太频繁了，过一会儿再试', conflict: '两台设备同时在改，过一会儿再试', server: 'GitHub 出了点问题，过一会儿再试' };
 
-// ---- 开工 ---- 开着的时候，Grok Bot 每 15 分钟看一次；Claude 由门铃叫醒，见 book.js 的 ring
+// ---- 开工 ---- 三步，一步等一步：Grok Bot 挑，Claude 评估，给建议。怎么叫醒他们，见 book.js 的 ring
 const at = t => new Date(t + 324e5).toISOString().slice(0, 16).replace('T', ' '), since = t => (at(t).slice(0, 10) === at(Date.now()).slice(0, 10) ? '' : date(at(t).slice(0, 10)).md + ' ') + at(t).slice(11), working = () => !S.demo && Book.data.work && Book.data.work.on ? Book.data.work : null, COMING = ['wait', 'here'];
+// 这次开工走到哪了：wait 等 Grok Bot，here 等 Claude，done 有建议了，late 都没来。点完开工马上又停下的，半小时里也照样等结果
+function flow() {
+  const w = working(), b = S.demo ? null : Book.data.bell, on = w ? w.at : b && b.want === '开工' && b.on && Date.now() - b.u < 18e5 ? b.on : ''; if (!on) return null;
+  const mine = x => x && x.on === on ? x : null, L = mine(S.got.live), rv = mine(S.got.review), wait = Math.max(0, Math.round((Date.now() - Date.parse(on)) / 1000)); if (S.flow !== on) { S.flow = on; S.sawLive = 0; } if (L && !S.sawLive) S.sawLive = Date.now();
+  return { on, L, rv, wait, slow: wait > 150, state: rv ? 'done' : L ? Date.now() - S.sawLive > 3e5 ? 'late' : 'here' : wait > 420 ? 'late' : 'wait' };
+}
 const wrote = () => Book.data.bell && Book.data.bell.want === '复盘' ? S.got.recap : S.got.review;  // 叫 Claude 做的那件事，写在哪
-// 叫了 Claude 以后走到哪一步：wait 在路上，here 来了，done 做完了，late 没听到。空的是没叫过
+// 单独叫 Claude 的时候走到哪一步：wait 在路上，here 来了，done 做完了，late 没听到。空的是没叫过
 function called() {
-  const b = Book.data.bell, ago = b && !S.demo ? Date.now() - b.u : 1 / 0, f = wrote(); if (!(ago < 216e5)) return '';
+  const b = Book.data.bell, ago = b && !S.demo ? Date.now() - b.u : 1 / 0, f = wrote(); if (!(ago < 216e5)) return ''; if (b.want === '开工') return flow()?.state || '';
   return f && tokyo(f.at) >= b.u - 6e4 ? 'done' : 'bell' in Book.data.dirty ? 'wait' : !Book.data.rang ? 'late' : S.got.here ? ago < 36e5 ? 'here' : 'late' : ago < 9e5 ? 'wait' : 'late';
 }
-function call(want) { if (S.demo) return toast('演习里 Claude 已经评估好了，点“看 Claude 的评估”'); if (!Book.on) return talk(want); S.got.here = false; Book.mark('bell', { v: 1, want, at: nowIso(), u: Date.now() }).then(synced); paint(); }
-function turn(on) { Book.mark('hold', { on, at: nowIso().slice(0, 19) + 'Z' }).then(synced); toast(on ? '开工了，正在叫 Grok Bot 和 Claude' : '停下了'); if (on) call('开工'); else paint(); }
+function call(want, on) { if (S.demo) return toast('演习里 Claude 已经评估好了，点“看 Claude 的评估”'); if (!Book.on) return talk(want); S.got.here = false; Book.mark('bell', { v: 1, want, at: nowIso(), u: Date.now(), ...(on ? { on } : {}) }).then(synced); paint(); }
+function turn(on) { const t = nowIso().slice(0, 19) + 'Z'; Book.mark('hold', { on, at: t }).then(synced); toast(on ? '开工了，正在叫 Grok Bot' : '停下了'); if (on) call('开工', t); else paint(); }
+const lateLine = () => h('div', {}, 'Claude 没听到。', btn('复制一句话，去讨论串叫它', () => talk(Book.data.bell.want), 'link'));
 function claudeLine() {
-  const k = called(); if (!k) return null; if (k === 'late') return h('div', {}, 'Claude 没听到。', btn('复制一句话，去讨论串叫它', () => talk(Book.data.bell.want), 'link'));
-  return h('div', {}, k === 'done' ? `Claude ${hm(wrote().at)} 看完了。` : k === 'here' ? 'Claude 来了，正在看。' : '叫了 Claude，一般两三分钟就来。');
+  const k = called(); if (!k || Book.data.bell.want === '开工') return null; if (k === 'late') return lateLine();
+  return h('div', {}, k === 'done' ? `Claude ${hm(wrote().at)} 看完了。` : k === 'here' ? 'Claude 来了，正在看。' : '叫了 Claude，一般一分钟左右。');
+}
+const waited = f => `正在叫它，等了 ${f.wait} 秒，一般一分钟左右`;
+function track(f) {
+  const n = f.L ? 2 : 1, off = 'bell' in Book.data.dirty || 'hold' in Book.data.dirty, row = (i, name, text) => h('li' + (i < n ? '.done' : i === n ? '.now' : ''), {}, h('b', {}, name), h('span', { id: i === 1 && !f.L && !off && !f.slow && 'wait' }, text));
+  return [h('ol.flow', {}, row(1, 'Grok Bot 挑币', f.L ? `${hm(f.L.at)} 看了 ${f.L.seen} 个币${f.L.by === 'Claude' ? '，它没来，是 Claude 替它看的' : ''}` : off ? '还没连上网，连上会自动再叫' : f.state === 'late' ? '没来' : f.slow ? '它没来，Claude 正在替它挑' : waited(f)), row(2, 'Claude 评估', f.L ? f.state === 'late' ? '没来' : '正在看，一般半分钟' : '等 Grok Bot 交了就开始'), row(3, '购买建议', '评估完就写在这里')), f.state === 'late' && lateLine()];
+}
+// 照建议做完了，就不再写着“今天买”，免得买两次
+function advice(a) {
+  const b = book(), D = decided(), has = k => b.hold.some(z => z.k === k), L = [...a.buy || [], ...a.sell || []], done = L.length && !(a.buy || []).some(k => !has(k) && !(D[k] && D[k].d === 'no')) && !(a.sell || []).some(has);
+  return h('div.say', {}, h('small', {}, `Claude ${hm(a.at)} 的建议`), h('b.big', {}, done ? '都照着做完了' : a.title), !done && h('div', {}, a.say));
 }
 function bench() {
-  const w = working(); if (!w) return h('div.tip', {}, h('div', {}, h('b', {}, 'Grok Bot 和 Claude 停着'), h('div', {}, Book.data.work && Date.now() - Date.parse(Book.data.work.at) < 12e5 ? '刚停下。Grok Bot 下次来看到，就不再看了。' : '每天早上 9 点多会自己做一遍。别的时间想一起看，点开工。'), claudeLine()), btn('开工', () => turn(true), 'blue'));
-  const t = Date.parse(w.at), L = S.got.live && S.got.live.on === w.at ? S.got.live : null, old = Date.now() - (L ? tokyo(L.at) : t), hot = L ? L.rows.filter(r => r[0] === '买') : [], soon = S.got.review && S.got.review.soon || {}, quiet = L && !L.note.length && !hot.length;
-  const bot = 'bell' in Book.data.dirty || 'hold' in Book.data.dirty ? '还没通知到 Grok Bot，连上网会自动再试。' : !L ? old < 72e4 ? '正在叫 Grok Bot，一般几分钟就来。' : S.got.live ? 'Grok Bot 还没来。去跟它说一句“开工了”。' : 'Grok Bot 还没来。要先把看盘的话发给它一次，在设置第 4 项。' : old < 24e5 ? `Grok Bot ${hm(L.at)} 看过，比特币 ${num(L.btc)}。${quiet ? '没有要你做的事。' : ''}` : `Grok Bot ${hm(L.at)} 以后没再来看。去跟它说一句“开工了”。`;
-  return h('div.bench', {}, h('div.between', {}, h('b.lit', {}, `开工中，${since(t)} 开始`), btn('停下', () => turn(false), 'small')), h('div', {}, bot), claudeLine(), L && L.note.map(n => h('div.say', {}, n[0])),
-    hot.length > 0 && h('div.say', {}, `照现在的价收盘，会上明天名单的有 ${hot.length} 个${L.switch === '开' ? '' : '，不过小头的开关关着，不能买'}：`, hot.slice(0, 8).map(r => { const q = soon[key(r[2], r[3])]; return h('div', {}, h('b', {}, r[1]), ` 现在 ${price(+r[4])}，成交 ${money(+r[6])}`, q && h('span.mute', {}, `。Claude：${q.short}`)); }), hot.length > 8 && h('div', {}, `还有 ${hot.length - 8} 个`)),
-    h('div.mute', {}, '白天看到的只当提醒，买卖都等早上 9 点收盘。做完记得点停下，看盘会用掉 Grok Bot 每周的额度。'));
+  const w = working(), f = flow(), going = f && f.state !== 'done', rv = review(), a = rv && rv.advice, L = w && f ? f.L : null, hot = L ? L.rows.filter(r => r[0] === '买') : [], asleep = L && Date.now() - tokyo(L.at) > 24e5;
+  return h('div.bench' + (w ? '' : '.off'), {}, h('div.between', {}, w ? h('b.lit', {}, `开工中，${since(Date.parse(w.at))} 开始`) : h('b', {}, 'Grok Bot 和 Claude 停着'), w ? btn('停下', () => turn(false), 'small') : btn('开工', () => turn(true), 'blue')),
+    !w && !f && h('div', {}, '每天早上 9 点多会自己做一遍。别的时间想一起看，点开工。'), going && track(f), claudeLine(), !going && a && advice(a),
+    !going && f && h('div.mute', {}, `${f.L && f.L.by === 'Claude' ? 'Grok Bot 没来，Claude' : 'Grok Bot'} ${hm(f.L ? f.L.at : f.rv.at)} 看了 ${f.L ? f.L.seen : ''} 个币，Claude ${hm(f.rv.at)} 评估完。`),
+    L && L.note.map(n => h('div.say', {}, n[0])),
+    !going && hot.length > 0 && h('div', {}, h('div.mute', {}, '照现在的价，会上明天名单的：'), hot.slice(0, 8).map(r => { const k = key(r[2], r[3]), q = rv && ((rv.soon || {})[k] || (rv.coins || {})[k]); return h('div', {}, h('b', {}, r[1]), ` 现在 ${price(+r[4])}，成交 ${money(+r[6])}`, q && h('span.mute', {}, `。${q.short}`)); }), hot.length > 8 && h('div', {}, `还有 ${hot.length - 8} 个`)),
+    w && !going && h('div.mute', {}, (asleep ? `Grok Bot ${hm(L.at)} 以后没再看，它的电脑多半睡着了。打开 Grok Bot，它就接着看。` : 'Grok Bot 开着的时候会一直看，有新情况 Claude 再评估。') + '买卖都等早上 9 点收盘，不用看了就点停下。'));
 }
 
 // ---- 今天 ----
@@ -101,7 +119,7 @@ function today() {
   const head = S.step && !c ? '正在算今天的名单' : !c ? '今天没算出来' : sells.length ? `今天先卖 ${sells.length} 个` : off ? '今天不用买' : ask ? `${ask} 个币等你审` : buy ? `审完了，去买 ${buy} 个` : own ? '今天做完了' : !all.length ? '今天没有挑到币' : broke ? '小头先停' : '今天不买';
   const diff = g && c ? all.filter(x => x.grok && x.mine === false || !x.grok && x.mine && !x.own || x.grok && x.mine && !x.same).length + ((g.switch === '开') !== c.sw.on ? 1 : 0) : 0;
   const gt = S.got.listErr === 'sum' && !S.demo ? 'Grok Bot 的名单抄错了数字，先看重算的' : g ? `Grok Bot ${hm(g.at)} 交了 ${g.buy.length} 个` : 'Grok Bot 还没交，网页自己算好了，照样能审', ct = !c || !g ? '' : diff ? `，有 ${diff} 处对不上` : '，重算一样';
-  const why = S.step && !c ? S.step + '，大约二十秒。' : !c ? lostWhy() : (off ? `比特币要收在 ${num(c.sw.need)} 以上，小头才能买。` + (all.length ? `下面 ${all.length} 个只用来核对，不用买。` : '') : !all.length ? `看了 ${c.seen} 个币，没有一个创 20 天新高。这很正常。` : `${gt}${ct}。` + (rv ? bad ? `Claude 拦下 ${bad} 个，剩下的你来定。` : 'Claude 查完了，都能买。' : 'Claude 还没评估。')) + (c.lost.length ? `${c.lost.join('、')} 没读到，先不算。` : '');
+  const why = S.step && !c ? S.step + '，大约二十秒。' : !c ? lostWhy() : (off ? (rv && rv.advice && !S.demo ? '' : `比特币要收在 ${num(c.sw.need)} 以上，小头才能买。`) + (all.length ? `下面 ${all.length} 个只用来核对，不用买。` : '') : !all.length ? `看了 ${c.seen} 个币，没有一个创 20 天新高。这很正常。` : `${gt}${ct}。` + (rv ? bad ? `Claude 拦下 ${bad} 个，剩下的你来定。` : 'Claude 查完了，都能买。' : 'Claude 还没评估。')) + (c.lost.length ? `${c.lost.join('、')} 没读到，先不算。` : '');
   const act = c && c.big.act !== '不动' ? c.big.act : '';
   return [h('div.main', {},
     h('header', {}, h('div.mute', {}, `${E.full}，按早上 9 点的收盘算`), h('h1', {}, head), h('div.why', {}, why)),
@@ -142,7 +160,7 @@ function side(c, b, g, rv, ask, sells, off, diff) {
 }
 function who(g, rv, ask, c, off, diff, sells) {
   const t = k => h('div.between.row', {}, h('span', {}, k[0]), h('b' + (k[2] ? '.' + k[2] : ''), {}, k[1])), k = called(), url = Book.data.money.claude;
-  return h('section', {}, h('h3', {}, '谁做到哪了'), [['Grok Bot', g ? `${hm(g.at)} 交了名单` : S.got.listErr === 'sum' ? '抄错了数字' : '还没交', g ? '' : 'red'], ['网页重算', S.step ? '正在算' : !c ? '没算出来' : diff ? `有 ${diff} 处对不上` : g ? '算完，一样' : '算完了', c && !diff ? '' : 'red'], ['Claude', { wait: '正在过来', here: '正在看' }[k] || (rv ? '评估完了' : '还没评估'), ''], ['你', sells ? `要卖 ${sells} 个` : off ? '今天不用审' : ask ? `还差 ${ask} 个` : c ? '审完了' : '', ask || sells ? 'blue' : '']].map(t),
+  return h('section', {}, h('h3', {}, '谁做到哪了'), [['Grok Bot', g ? `${hm(g.at)} 交了名单` : S.got.listErr === 'sum' ? '抄错了数字' : '还没交', g ? '' : 'red'], ['网页重算', S.step ? '正在算' : !c ? '没算出来' : diff ? `有 ${diff} 处对不上` : g ? '算完，一样' : '算完了', c && !diff ? '' : 'red'], ['Claude', { wait: Book.data.bell?.want === '开工' ? '等 Grok Bot 交' : '正在过来', here: '正在看' }[k] || (rv ? '评估完了' : '还没评估'), ''], ['你', sells ? `要卖 ${sells} 个` : off ? '今天不用审' : ask ? `还差 ${ask} 个` : c ? '审完了' : '', ask || sells ? 'blue' : '']].map(t),
     !COMING.includes(k) && btn(rv ? '叫 Claude 再看一遍' : '请 Claude 评估', () => call('评估'), 'out'), !S.demo && rv && /^https:\/\/claude\.ai\//.test(url || '') && link('去和 Claude 聊', url, 'a.more'), !S.demo && c && !S.step && btn('刷新，重新算一遍', () => { pull(); calc(true); }, 'link'));
 }
 // 门铃没挂上的时候用的老办法：复制一句话，去讨论串发

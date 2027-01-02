@@ -1,16 +1,17 @@
-"""选币工作台每天跑的程序。只读公开行情：不登录、不下单、碰不到钱。
+"""选币工作台的选币程序。只读公开行情：不登录交易所、不下单、碰不到钱。
 
-每天东京时间早上 9:05 以后运行：
-    python3 desk.py [手上的币的合约地址 …] [pot=小头现在的总额] [wallet=钱包地址]
-最后会印出两段：发给主人的话，和要存进记录本的名单。
+Grok Bot 每次只运行这一条：每天早上 9:05 一次，主人点“开工”的时候一次。
+    python3 desk.py go repo=主人/记录本 bell=门铃的号码
+它自己读记录本、选币、存进去、叫 Claude 来评估，最后印一句给主人的话。钥匙从环境变量 DESK_KEY 拿，只开得了记录本。
+它还在后台留一个小程序，每 5 秒看一眼主人有没有点开工，不用再叫 Grok Bot，也就不花额度。
 
-主人点了“开工”以后，每 15 分钟运行：
-    python3 desk.py watch [和上面一样的参数] on=开工的时间
-它假装现在就收盘，照一样的规则算一遍，最后印出“接下来做”。没有 on= 就是停下了。
+没有钥匙的时候用老办法，读写记录本靠 Grok Bot 自己的连接器：
+    python3 desk.py [手上的币的合约地址 …] [pot=小头现在的总额] [wallet=钱包地址]     每天的名单
+    python3 desk.py watch [和上面一样的参数] on=开工的时间 [bell=门铃的号码]           假装现在就收盘，照一样的规则看一次
 
 核对用：at=2026-12-31 只算到这天收盘；from=2026-01-01 列出这天以后大头的买卖日；btc=价格 手动补昨天的收盘价
 """
-import concurrent.futures as cf, datetime as dt, hashlib, io, json, pathlib, sys, time, urllib.request as ur, uuid, zipfile
+import base64, concurrent.futures as cf, contextlib, datetime as dt, hashlib, io, json, os, pathlib, random, re, subprocess, sys, time, urllib.error as ue, urllib.request as ur, uuid, zipfile
 
 SITE = 'https://juyi1223.github.io/crypto-practice/desk/'
 WEB3 = 'https://web3.binance.com/bapi/defi/'
@@ -144,9 +145,18 @@ def coins(R, held=()):
     return L, [x for x in L if mine(x) or not x.get('offline') and not x.get('fullyDelisted')], mine
 
 
+READ = {}
+
+
 def candles(x, n=30, live=False):
-    """[开盘时间, 开, 高, 低, 收, 成交额]，只要已经收盘的。live：连今天还没收盘的也要。"""
-    now = int(time.time() * 1000)
+    """[开盘时间, 开, 高, 低, 收, 成交额]，只要已经收盘的。live：连今天还没收盘的也要。一分钟内读过的不再读。"""
+    now, had = int(time.time() * 1000), READ.get((x['alphaId'], n))
+    if not had or now - had[0] > 6e4:
+        had = READ[x['alphaId'], n] = now, bars(x, n)
+    return [[int(k[0]), *map(float, k[1:5]), float(k[7])] for k in had[1] if live or int(k[6]) < now]
+
+
+def bars(x, n):
     for q in ('USDT', 'USDC'):
         for i in range(5):
             j = get(WEB3 + f'v1/public/alpha-trade/klines?symbol={x["alphaId"]}{q}&interval=1d&limit={n}')
@@ -156,7 +166,7 @@ def candles(x, n=30, live=False):
         else:
             raise Stop('币安行情太忙，过几分钟再跑一次')
         if j.get('data'):
-            return [[int(k[0]), *map(float, k[1:5]), float(k[7])] for k in j['data'] if live or int(k[6]) < now]
+            return j['data']
     return []
 
 
@@ -239,9 +249,22 @@ def usd(v):
     return f'{v / 1e4:,.0f} 万美元' if v >= 1e4 else f'{v:,.0f} 美元'
 
 
+def words(argv):
+    return dict(x.split('=', 1) for x in argv if '=' in x), [x for x in argv if '=' not in x]
+
+
 def main(argv):
-    A = dict(x.split('=', 1) for x in argv if '=' in x)
-    held = [x for x in argv if '=' not in x]
+    """算今天的名单，印出来。"""
+    r = daily(*words(argv))
+    if r:
+        o, text, T = r
+        print('\n==== 发给主人的话（原样发，不要改）====\n' + '\n'.join(T))
+        print(f'\n==== 存进记录本：desk/list/{o["day"]}.json（原样存，一个字都不要改）====\n{text}')
+        return o
+
+
+def daily(A, held):
+    """今天的名单：(要存的, 写成文字, 发给主人的话)。只核对以前的日子时没有名单。"""
     R, yday = rules(), dt.datetime.now(dt.timezone.utc).date() - DAY
     last, first, pot = D(A['at']) if 'at' in A else yday, D(A.get('from', R['from'])), float(A.get('pot', 100))
     b, s = R['big'], R['small']
@@ -263,7 +286,7 @@ def main(argv):
     if last != yday:
         return None
     L, want, mine = coins(R, held)
-    with cf.ThreadPoolExecutor(20) as ex:
+    with cf.ThreadPoolExecutor(32) as ex:
         seen = list(zip(want, ex.map(candles, want)))
     buy, hold, found, old = [], [], set(), []
     shut = int(dt.datetime(last.year, last.month, last.day, tzinfo=dt.timezone.utc).timestamp() * 1000)  # 最后一根日线该是这一天
@@ -308,12 +331,10 @@ def main(argv):
         T.append(f'手上的 {"、".join(lost)} 在币安名单里没找到，请主人核对。')
     if blind:
         T.append('钱包这次没读到，不影响名单。')
-    print('\n==== 发给主人的话（原样发，不要改）====\n' + '\n'.join(T))
-    print(f'\n==== 存进记录本：desk/list/{o["day"]}.json（原样存，一个字都不要改）====\n{text}')
-    return o
+    return o, text, T
 
 
-# ---- 看盘 ---- 主人点了“开工”以后，每 15 分钟看一次
+# ---- 看盘 ---- 主人点了“开工”，就照现在的价看一次
 def look(A, held, R, now):
     """假装现在就收盘，照一样的规则算一遍。返回 (要存的, 现在的情况 [(记号, 一句话)], 照现在的价会上明天名单的币)。"""
     s, day, first = R['small'], now.date(), D(R['from'])
@@ -325,11 +346,11 @@ def look(A, held, R, now):
     c, line, opened = B['close'], need(K, yday, R), int(dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc).timestamp() * 1000)
     sw, was = c > line, old['close'] > mean(K, yday, s['switch'])
     L, want, mine = coins(R, held)
-    with cf.ThreadPoolExecutor(20) as ex:
+    with cf.ThreadPoolExecutor(32) as ex:
         seen = [(x, k) for x, k in zip(want, ex.map(lambda x: candles(x, live=True), want)) if k]
     have, hot, T, wait = [], [], [], '早上 9 点收盘还在'
     if sw != was:
-        T.append((f'开关{sw}', f'比特币到 {c:,.0f} 了，站上了小头的开关线 {line:,.0f}。{wait}上面，小头才能买。' if sw else f'比特币到 {c:,.0f} 了，掉到小头的开关线 {line:,.0f} 下面。{wait}下面，小头就不能买' + ('，手上的也要全卖。' if held else '。')))
+        T.append(('开关开' if sw else '开关关', f'比特币到 {c:,.0f} 了，站上了小头的开关线 {line:,.0f}。{wait}上面，小头才能买。' if sw else f'比特币到 {c:,.0f} 了，掉到小头的开关线 {line:,.0f} 下面。{wait}下面，小头就不能买' + ('，手上的也要全卖。' if held else '。')))
     if B['act'] != '不动':
         T.append((f'大头{B["act"]}', f'比特币到 {c:,.0f} 了，高过大头的买入线 {B["buy"]:,.0f}。{wait}上面，大头就要买。' if B['act'] == '买' else f'比特币到 {c:,.0f} 了，低过大头的卖出线 {B["sell"]:,.0f}。{wait}下面，大头就要卖。'))
     T += [(f'低买{p:.0f}', f'比特币今天碰到低买价 {p:,.0f}。去币安看看，那张买单成交没有。') for p, hit in B['lows'] if hit and (p, True) not in old['lows']]
@@ -344,59 +365,244 @@ def look(A, held, R, now):
             p = picks(x, k, R)
             hot += [['买', *row, g(p[0]), f'{z[5]:.0f}']] if p else []
     hot.sort(key=lambda r: -float(r[6]))
-    return {'v': 1, 'by': 'Grok Bot', 'at': f'{now + dt.timedelta(hours=9):%Y-%m-%d %H:%M}', 'on': A['on'], 'day': str(day), 'btc': f'{c:.2f}', 'line': f'{line:.2f}', 'switch': '开' if sw else '关',
-            'big': B['act'], 'seen': str(len(seen)), 'rules': R['v'], 'rows': have + hot, 'note': [[t] for _, t in T]}, T, hot
+    try:
+        hours = (now - when(A['on'])).total_seconds() / 3600
+    except (ValueError, TypeError):
+        hours = 0
+    if hours >= 12:
+        T.append((f'久{hours // 12:.0f}', f'已经开工 {hours // 12 * 12:.0f} 个小时了。不用看了，就到工作台点“停下”。'))
+    return {'v': 1, 'by': A.get('by', 'Grok Bot'), 'at': f'{now + dt.timedelta(hours=9):%Y-%m-%d %H:%M}', 'on': A['on'], 'day': str(day), 'btc': f'{c:.2f}', 'line': f'{line:.2f}', 'switch': '开' if sw else '关',
+            'big': B['act'], 'seen': str(len(seen)), 'rules': R['v'], 'rows': have + hot, 'note': [[t, k] for k, t in T]}, T, hot
+
+
+def when(t):
+    return dt.datetime.fromisoformat(t.replace('Z', '+00:00'))
+
+
+def tell(o, T, hot):
+    """看完一次，给主人的一句话。"""
+    n = '、'.join(r[1] for r in hot[:8]) + (f' 等 {len(hot)} 个' if len(hot) > 8 else '')
+    return [f'开工了，看了 {o["seen"]} 个币。比特币现在 {float(o["btc"]):,.0f}，照这个价收盘，小头' + ('能买' if o['switch'] == '开' else '还不能买') +
+            (f'，会上明天名单的有 {len(hot)} 个：{n}。' if hot else '，也没有币会上明天的名单。')] + [t for _, t in T] + ['已经交给 Claude 评估，结果会写在工作台上。']
+
+
+def todo(*t):
+    print('\n==== 接下来做，一条一条照做 ====\n' + '\n'.join(f'{i}. {x}' for i, x in enumerate(t, 1)) if len(t) > 1 else '\n==== 接下来做 ====\n' + t[0])
 
 
 def watch(argv):
-    """看一次，印出“接下来做”。说过的不再说：说过什么记在电脑里，换一天或者重新开工就清掉。"""
-    A, held, now = dict(x.split('=', 1) for x in argv if '=' in x), [x for x in argv if '=' not in x], dt.datetime.now(dt.timezone.utc)
-    todo, keep = lambda *t: print('\n==== 接下来做，一条一条照做 ====\n' + '\n'.join(t)), '1. “看盘”任务要开着，每 15 分钟一次。现在暂停着的话，把它打开。'
+    """没有钥匙的时候看一次：印出要存的，和接下来要做的。"""
+    A, held = words(argv)
     if 'on' not in A:
-        return todo('主人点了“停下”。把“看盘”任务暂停，已经暂停就不用动。什么都不用存，一个字都不要发给主人。')
-    R = rules()
+        return todo('主人没有在开工，到此为止。什么都不用存，一个字都不要发给主人。')
     try:
-        o, T, hot = look(A, held, R, now)
+        o, T, hot = look(A, held, rules(), dt.datetime.now(dt.timezone.utc))
     except Stop as e:
-        return todo(keep, f'2. 这次没读到行情（{e}）。什么都不用存，一个字都不要发给主人，等下一次。')
-    home = next((p for p in (pathlib.Path('/workspace'), pathlib.Path.home()) if p.is_dir()), pathlib.Path('.'))
-    try:
-        old = json.loads((home / 'desk-watch.json').read_text())
-    except Exception:
-        old = {}
-    try:
-        hours = (now - dt.datetime.fromisoformat(A['on'].replace('Z', '+00:00'))).total_seconds() / 3600
-    except ValueError:
-        hours = 0
-    same = old.get('on') == A['on']
-    told = {k for k in old.get('told', []) if old.get('day') == o['day'] or k[0] == '久'} if same else set()
-    sw = o['switch'] == '开'
-    names = lambda L: '、'.join(r[1] for r in L[:8]) + (f' 等 {len(L)} 个' if len(L) > 8 else '')
-    say, new = [], [r for r in hot if '买' + r[3] not in told]
-    if not same and (old or hours < .4):  # 刚开工，先报一声。没有以前的记录、又不是刚开工，多半是电脑重装了，不吵主人
-        say.append(f'开工了。以后每 15 分钟看一次，有新情况才说话。现在比特币 {float(o["btc"]):,.0f}，照这个价收盘，小头' + ('能买' if sw else '还不能买') + (f'，会上明天名单的有 {len(hot)} 个：{names(hot)}。' if hot else '，也没有币会上明天的名单。'))
-    elif new and sw:
-        say.append(f'{names(new)} 冲过 {R["small"]["high"]} 天最高价了。早上 9 点收盘还在上面，才会上名单，先别买。')
-    if hours >= 12:
-        T.append((f'久{hours // 12:.0f}', f'已经看了 {hours // 12 * 12:.0f} 个小时。不用看了就到工作台点“停下”，看盘会一直用每周的额度。'))
-    say += [t for k, t in T if k not in told]
-    told |= {k for k, _ in T} | ({'买' + r[3] for r in hot} if sw else set())
-    text = write(o, LIVE)
-    try:
-        (home / 'desk-watch.json').write_text(json.dumps({'on': A['on'], 'day': o['day'], 'told': sorted(told)}, ensure_ascii=False))
-        (home / 'live.json').write_text(text)
-        where = f'程序也把它存成了文件 {home / "live.json"}，直接用这个文件也行。'
-    except OSError:
-        where = ''
-    if say:
-        print('\n==== 发给主人的话（原样发，不要改）====\n' + f'看盘 {o["at"][11:]}\n' + '\n'.join(say))
-    print(f'\n==== 存进记录本：desk/live.json（原样存，一个字都不要改）====\n{text}')
-    todo(keep, f'2. 把上面那段 JSON 原样存进记录本的 desk/live.json，盖掉旧的。{where}', '3. 把“发给主人的话”原样发给主人，别的不用说。' if say else '3. 这次没有新情况，一个字都不要发给主人。')
+        return todo(f'这次没读到行情（{e}）。什么都不用存，把这句话原样发给主人。')
+    print('\n==== 发给主人的话（原样发，不要改）====\n' + '\n'.join(tell(o, T, hot)))
+    print(f'\n==== 存进记录本：desk/live.json（原样存，一个字都不要改）====\n{write(o, LIVE)}')
+    todo('把上面那段 JSON 原样存进记录本的 desk/live.json，盖掉旧的，分支是 main。', *([f'把 {A["bell"]} 号合并请求关掉，是关掉，不是合并。这是叫 Claude 来评估，它会自己再打开。'] if A.get('bell') else []), '把“发给主人的话”原样发给主人，别的不用说。')
     return o
+
+
+# ---- 一条命令做完 ---- 用主人给的钥匙直接读写记录本，不用 Grok Bot 一个字一个字抄
+API, GAP = 'https://api.github.com/', 600  # GAP：开工以后隔多少秒再看一次
+
+
+class Shut(Stop):
+    """钥匙打不开记录本。"""
+
+
+def gh(path, method='GET', body=None, tag=''):
+    """返回 (状态, 内容, 版本号)。带着上次的版本号去问，没变就回答 304。钥匙只从环境变量拿，不印出来，也不写进文件。"""
+    h = {'Authorization': 'Bearer ' + os.environ.get('DESK_KEY', '').strip(), 'Accept': 'application/vnd.github+json', 'User-Agent': 'crypto-desk', **({'If-None-Match': tag} if tag else {})}
+    for k in range(4):
+        try:
+            with ur.urlopen(ur.Request(API + path, data=json.dumps(body).encode() if body else None, headers=h, method=method), timeout=15) as r:
+                t = r.read()
+                return r.status, json.loads(t) if t else None, r.headers.get('ETag') or ''
+        except ue.HTTPError as e:
+            if e.code < 500 and e.code != 429:
+                return e.code, None, tag
+            err = e.code
+        except (OSError, ValueError) as e:  # 只说是哪一类错，不印原文，免得把钥匙带出来
+            err = type(e).__name__
+        time.sleep(.5 * (k + 1))
+    raise Stop(f'连不上 GitHub（{err}）')
+
+
+def read(repo, name, tag=''):
+    c, o, tag = gh(f'repos/{repo}/contents/desk/{name}?ref=main', tag=tag)
+    return c, base64.b64decode(o['content']).decode() if c == 200 else '', tag
+
+
+def good(t, kind):
+    """是一份好的名单或者看盘结果就给出来，校验码不对就当没有。"""
+    try:
+        o = json.loads(t)
+        return o if stamp(o, kind) == o['sum'] else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def save(repo, name, text, say):
+    """别人刚好也在存的时候会撞上，重新读一下再存。"""
+    for k in range(6):
+        c, o, _ = gh(f'repos/{repo}/contents/desk/{name}?ref=main')
+        if c in (200, 404):
+            c = gh(f'repos/{repo}/contents/desk/{name}', 'PUT', {'message': say, 'content': base64.b64encode(text.encode()).decode(), 'branch': 'main', **({'sha': o['sha']} if o else {})})[0]
+        if c in (200, 201):
+            return
+        if c not in (409, 422):
+            break
+        time.sleep(.3 * k + random.random() * .5)
+    raise (Shut if c in (401, 403, 404) else Stop)(f'存不进记录本，GitHub 回答 {c}')
+
+
+def ring(repo):
+    """叫 Claude：删掉门铃的分支，那张合并请求就自己关了，Claude 几秒钟就醒，再把它挂回去。已经没有了，就是刚叫过。"""
+    try:
+        a = json.loads(read(repo, 'account.json')[1])
+    except ValueError:
+        return
+    door = a.get('ask') or a.get('bell') or ''
+    if re.fullmatch(r'claude/[\w.-]+', door):
+        gh(f'repos/{repo}/git/refs/heads/{door}', 'DELETE')
+
+
+def step(repo, S):
+    """看一眼记录本，该做什么就做什么。S 记着上一次看到的，给 {} 就是从头看。返回给主人的话，没有事就是空的。"""
+    now, say, call = dt.datetime.now(dt.timezone.utc), [], False
+    c, t, tag = read(repo, 'hold.txt', S.get('tag', ''))
+    if c == 200:
+        S['hold'], S['tag'] = t, tag
+    elif c != 304 and (c != 404 or gh(f'repos/{repo}')[0] != 200):
+        raise Shut(f'GitHub 回答 {c}')
+    (A, held), day = words(S.get('hold', '').split()), str(now.date())
+    # 今天的名单还没交，就先交。9 点收盘以后等 3 分钟，价格才定得下来
+    if S.get('day') != day and (now.hour, now.minute) >= (0, 3):
+        if not good(read(repo, f'list/{day}.json')[1], LIST):
+            with contextlib.redirect_stdout(io.StringIO()):
+                _, text, say = daily(A, held)
+            save(repo, f'list/{day}.json', text, f'Grok Bot：名单 {day}')
+            call = True
+        S['day'] = day
+    on = A.get('on')
+    if not on and c == 200:  # 点了开工，没等到结果又点了停下：也看一次，不让主人白点
+        try:
+            b = json.loads(read(repo, 'bell.json')[1])
+            on = b['on'] if b['want'] == '开工' and 0 <= (now - when(b['at'])).total_seconds() < GAP else None
+        except (ValueError, KeyError, TypeError):
+            pass
+    if on and S.get('on') != on:
+        o = good(read(repo, 'live.json')[1], LIVE)
+        S.update(on=on, told=set(), last=None, mine=False)
+        if o and o['on'] == on:  # 已经看过了。是 Claude 替的，自己就再看一遍，只是不再报一次开工
+            S.update(mine=o['by'] == 'Grok Bot', last=when(o['at'].replace(' ', 'T') + ':00+09:00'), told={n[1] for n in o['note'] if len(n) > 1} | {'买' + r[3] for r in o['rows'] if r[0] == '买' and o['switch'] == '开'}, date=o['day'])
+    if on and (not S['mine'] or A.get('on') and (now - S['last']).total_seconds() >= GAP):
+        o, T, hot = look({**A, 'on': on}, held, rules(), now)
+        told = {k for k in S['told'] if S.get('date') == o['day'] or k[0] == '久'}
+        keys = {k for k, _ in T} | ({'买' + r[3] for r in hot} if o['switch'] == '开' else set())
+        save(repo, 'live.json', write(o, LIVE), f'Grok Bot：看盘 {o["at"]}')
+        say, call = (say, call or bool(keys - told)) if S['last'] else (tell(o, T, hot), True)  # 第一次一定叫 Claude，以后有新情况才叫
+        S.update(last=now, told=told | keys, date=o['day'], mine=True)
+    if call:
+        ring(repo)
+    return say
+
+
+def home():
+    return next((p for p in (pathlib.Path('/workspace'), pathlib.Path.home()) if p.is_dir()), pathlib.Path('.'))
+
+
+@contextlib.contextmanager
+def alone():
+    """一台电脑上一次只让一个在做，免得两边交一样的。等不到也照做，多交一次不要紧。"""
+    try:
+        import fcntl
+        f = open(home() / 'desk.lock', 'w')
+    except (ImportError, OSError):
+        yield
+        return
+    with f:
+        for _ in range(80):
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(.5)
+        yield
+
+
+def go(argv):
+    """Grok Bot 每次只运行这一条。"""
+    A, _ = words(argv)
+    repo = A.get('repo', '')
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
+        raise Stop('命令里少了 repo=主人/记录本')
+    k = os.environ.get('DESK_KEY', '').strip()
+    try:
+        if not re.fullmatch(r'github_pat_\w{20,}', k):
+            raise Shut('DESK_KEY 不像钥匙，要以 github_pat_ 开头' if k else '程序没有拿到 DESK_KEY')
+        with alone():
+            say, err = [], ''
+            try:
+                say = step(repo, {})
+            except Shut:
+                raise
+            except Stop as e:
+                err = str(e)
+            here(repo, err)
+    except Shut as e:
+        bell = f' bell={A["bell"]}' if A.get('bell') else ''
+        return todo(f'钥匙没用上（{e}）。这次改用你的 GitHub 连接器，读仓库 {repo} 的 desk/hold.txt，里面只有一行，是运行程序要带的参数。',
+                    f'这次是每天的任务，就运行 python3 desk.py，后面带上那一行，把印出来的 JSON 原样存进它写的文件名，分支是 main。这次是开工，就运行 python3 desk.py watch{bell}，后面带上那一行，照它印的做。',
+                    f'把程序印的“发给主人的话”原样发给主人，最后加一句：钥匙没用上，{e}。')
+    leave(repo)  # 这次没算出来，后台的那个过一会儿会再试
+    if err:
+        raise Stop(err)
+    print('\n==== 发给主人的话（原样发，不要改，别的不用说）====\n' + '\n'.join(say) if say else '都做好了，没有新的事。到此为止，一个字都不要发给主人。')
+
+
+def here(repo, err):
+    """留个记号：Grok Bot 来过，钥匙能写。网页和 Claude 靠它知道接好了没有。"""
+    try:
+        save(repo, 'grok.json', json.dumps({'v': 1, 'at': f'{dt.datetime.now(dt.timezone(dt.timedelta(hours=9))):%Y-%m-%d %H:%M}', 'err': err}, ensure_ascii=False) + '\n', 'Grok Bot：来过')
+    except Shut:
+        raise
+    except Stop:
+        pass
+
+
+def leave(repo):
+    """在后台留一个小程序。上一次留的看到编号换了，自己就停。开不起来也不要紧，主人点开工时 Grok Bot 还会再来。"""
+    me = uuid.uuid4().hex[:8]
+    try:
+        (home() / 'desk-stay.txt').write_text(me)
+        with open(home() / 'desk-stay.log', 'w') as f:
+            subprocess.Popen([sys.executable, str(pathlib.Path(__file__).resolve()), 'stay', f'repo={repo}', f'id={me}'], stdin=subprocess.DEVNULL, stdout=f, stderr=f, cwd=home(), start_new_session=True)
+    except OSError:
+        pass
+
+
+def stay(argv):
+    """后台的小程序：每 5 秒看一眼记录本。编号换了、钥匙不能用了，或者一天半没有人来换新的，就自己停。"""
+    (A, _), S, bad, end = words(argv), {}, 0, time.time() + 36 * 3600
+    while time.time() < end and (home() / 'desk-stay.txt').read_text() == A['id']:
+        try:
+            with alone():
+                step(A['repo'], S)
+            bad = 0
+        except Shut as e:
+            return print(f'停了：{e}', flush=True)
+        except Exception as e:
+            bad += 1
+            print(f'{dt.datetime.now():%m-%d %H:%M:%S} {type(e).__name__} {e}', flush=True)
+        time.sleep(min(300, 30 * bad) or 5)
 
 
 if __name__ == '__main__':
     try:
-        watch(sys.argv[2:]) if sys.argv[1:2] == ['watch'] else main(sys.argv[1:])
+        {'go': go, 'stay': stay, 'watch': watch}[sys.argv[1]](sys.argv[2:]) if sys.argv[1:2] and sys.argv[1] in ('go', 'stay', 'watch') else main(sys.argv[1:])
     except Stop as e:
         sys.exit(f'今天没算出来：{e}')

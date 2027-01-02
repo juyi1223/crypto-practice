@@ -19,14 +19,16 @@ const Book = (() => {
 
   // 开工还是停下，写在 hold.txt 那一行的最后：on=开始的时间，或者 off=停下的时间。两台设备都点过，听后点的
   const workOf = t => { const m = /(?:^|\s)(on|off)=(\S+)/.exec(t || ''); return m ? { on: m[1] === 'on', at: m[2] } : null; }, later = (a, b) => !a || b && b.at > a.at ? b : a;
-  // 门铃：Claude 在记录本里挂着一张开着的合并请求。把它的分支删掉，请求自己就关了，Claude 几秒钟就醒。分支叫什么，写在 account.json 里
-  const door = () => `heads/${D.door}`, real = () => /^claude\/[\w.-]+$/.test(D.door || '');
+  // 门铃：记录本里一直开着两张合并请求。把它的分支删掉，请求自己就关了，订阅它的几秒钟就醒。“开工”那张 Grok Bot 和 Claude 都听，“叫 Claude”那张只有 Claude 听。分支叫什么，写在 account.json 的 bell 和 ask 里
+  const door = () => D.bell && D.bell.want !== '开工' && D.ask || D.door || '', real = () => /^claude\/[\w.-]+$/.test(door());
   async function ring() {
-    let ok = false; if (real() && Date.now() - D.bell.u < 36e5) try { await api(`repos/${repo}/git/refs/${door()}`, { method: 'DELETE' }); ok = true; } catch (e) { if (e.code === 'offline' || e.code === 'busy') throw e; }
+    let ok = false; if (real() && Date.now() - D.bell.u < 36e5) try { await api(`repos/${repo}/git/refs/heads/${door()}`, { method: 'DELETE' }); ok = true; } catch (e) { if (e.code === 'offline' || e.code === 'busy') throw e; }
     const last = Math.max(D.rang || 0, D.other || 0); D.rang = ok ? Date.now() : Date.now() - last < 6e5 ? last : 0;  // 门铃不在，可是十分钟内有哪台设备按过：Claude 正在过来
   }
   // 门铃又挂上了，就是 Claude 来了
-  const hung = async () => { if (!real() || !D.rang) return false; try { await api(`repos/${repo}/git/ref/${door()}`); return true; } catch { return false; } };
+  const hung = async () => { if (!real() || !D.rang) return false; try { await api(`repos/${repo}/git/ref/heads/${door()}`); return true; } catch { return false; } };
+  // 只问一句记录本有没有新东西，不把文件都读一遍
+  let tip = ''; const head = async () => (await api(`repos/${repo}/git/ref/heads/${BR}`)).object.sha, moved = async () => await head() !== tip;
 
   // 每一样东西存在哪个文件、怎么合、怎么写成文字。done：存好以后再做什么
   const out = o => JSON.stringify(o, null, 1) + '\n', newer = (a, b) => (b && (b.u || 0) >= (a && a.u || 0) ? b : a) || {};
@@ -54,10 +56,11 @@ const Book = (() => {
   function push() { if (!c) return Promise.resolve(false); return chain = chain.then(async () => { last = null; for (const k of Object.keys(D.dirty)) try { await one(k); } catch (e) { last = e.code; break; } return !left(); }); }
   // 从记录本读，和本机的合在一起
   async function pull(day) {
-    const R = {}; await Promise.all([['trades'], ['money'], ['decide', day]].map(async ([n, d]) => { const r = await get(DOC[n].file(d)); if (r) try { DOC[n].keep(DOC[n].join(DOC[n].parse(r.text), DOC[n].mine(d)), d); } catch { R.broken = DOC[n].file(d); } }));
-    const [list, review, account, recaps, hold, live] = await Promise.all([get(`list/${day}.json`), json(`review/${day}.json`), json('account.json'), names('recap'), get('hold.txt'), get('live.json')]);
-    D.work = later(workOf(hold && hold.text), D.work) || null; if (account) D.door = account.bell || ''; const here = await hung(); keep();
-    const newest = recaps.filter(f => /^\d{4}-\d\d-\d\d\.json$/.test(f)).sort().pop(); return { ...R, list: list ? list.text : D.lists[day] || null, review, account, live: live && live.text, here, recap: newest ? await json('recap/' + newest) : null };
+    const R = {}; try { tip = await head(); } catch (e) { if (e.code !== 'missing') throw e; } await Promise.all([['trades'], ['money'], ['decide', day]].map(async ([n, d]) => { const r = await get(DOC[n].file(d)); if (r) try { DOC[n].keep(DOC[n].join(DOC[n].parse(r.text), DOC[n].mine(d)), d); } catch { R.broken = DOC[n].file(d); } }));
+    const [list, review, account, recaps, hold, live, bell, bot] = await Promise.all([get(`list/${day}.json`), json(`review/${day}.json`), json('account.json'), names('recap'), get('hold.txt'), get('live.json'), json('bell.json'), json('grok.json')]);
+    D.work = later(workOf(hold && hold.text), D.work) || null; if (bell && bell.u > (D.bell ? D.bell.u : 0)) { D.bell = bell; D.rang = bell.u; }  // 别的设备叫的，这里也看得到走到哪一步
+    if (account) { D.door = account.bell || ''; D.ask = account.ask || ''; } const here = await hung(); keep();
+    const newest = recaps.filter(f => /^\d{4}-\d\d-\d\d\.json$/.test(f)).sort().pop(); return { ...R, list: list ? list.text : D.lists[day] || null, review, account, bot, live: live && live.text, here, recap: newest ? await json('recap/' + newest) : null };
   }
   // 别的设备上审过的日子，看“记录”时才去读
   async function history() { if (!c) return; const miss = (await names('decide')).map(f => f.slice(0, -5)).filter(d => /^\d{4}-\d\d-\d\d$/.test(d) && !D.decide[d]).sort().slice(-60); await Net.pool(miss, 6, async d => { const r = await get(`decide/${d}.json`); if (r) try { D.decide[d] = DOC.decide.parse(r.text); } catch { } }); keep(); return miss.length; }
@@ -67,6 +70,6 @@ const Book = (() => {
     shared = false; if (!write(KEY, c)) { c = old; throw err('store'); } D.dirty = { ...D.dirty, ...(D.trades.length ? { trades: 1 } : {}), ...(D.money.u ? { money: 1 } : {}) }; for (const d in D.decide) D.dirty['decide ' + d] = 1; keep();
   }
   const close = () => { write(KEY, null); c = null; shared = false; };
-  const keyUrl = `https://github.com/settings/personal-access-tokens/new?name=crypto-desk&description=${encodeURIComponent('选币工作台用，只能读写记录本')}&expires_in=366&contents=write`;
-  return { get on() { return !!c; }, get shared() { return shared; }, get data() { return D; }, get left() { return left(); }, get last() { return last; }, owner, base, repo, keyUrl, mark, push, pull, history, open, close, wire, get, json, put, read, write };
+  const newKey = (name, say) => `https://github.com/settings/personal-access-tokens/new?name=${name}&description=${encodeURIComponent(say)}&expires_in=366&contents=write`, keyUrl = newKey('crypto-desk', '选币工作台用，只能读写记录本'), botKeyUrl = newKey('grok-bot-desk', '给 Grok Bot 用，只能读写记录本');
+  return { get on() { return !!c; }, get shared() { return shared; }, get data() { return D; }, get left() { return left(); }, get last() { return last; }, owner, base, repo, keyUrl, botKeyUrl, mark, push, pull, moved, history, open, close, wire, get, json, put, read, write };
 })();

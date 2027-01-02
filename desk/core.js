@@ -49,7 +49,7 @@ const Core = (() => {
     if (!o) return { err: 'none' };
     if (!fits(o, LIST)) return { err: 'shape' }; return await stamp(o) === o.sum ? { list: o } : { err: 'sum', list: o };
   }
-  // 开工以后它每 15 分钟看一次，只留最新的一份。抄错了就当没看到，等下一次
+  // 开工以后照现在的价看的结果，只留最新的一份。抄错了就当没看到，等下一次
   async function readLive(text) { let o; try { o = JSON.parse(text); } catch { return null; } return o && fits(o, LIVE) && await stamp(o, LIVE) === o.sum ? o : null; }
   const key = (chain, a) => chain + ':' + (String(chain).startsWith('CT_') ? a : a.toLowerCase());
   const coin = r => ({ s: r[0], c: r[1], a: r[2], k: key(r[1], r[2]), p: +r[3], hi: +r[4], low: +r[5], vol: +r[6], level: r[7], tax: r[8], risk: r[9] ? r[9].split('、') : [], warn: r[10] ? r[10].split('、') : [] });
