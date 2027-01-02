@@ -19,7 +19,7 @@ function settings() {
         : [steps('打开币安 App，点“更多”，在“其他”里找到 API，点“创建 API”。', '选“系统生成”，名字写 desk，通过验证。', h('span', {}, '权限那里什么都不要改。', link('币安规定', 'https://www.binance.com/en/support/faq/detail/360002502072'), '：没填 IP 的系统钥匙，只能读，不能买卖和提币。'), '把 API Key 和 Secret Key 分别粘贴到下面。钥匙只留在这台设备上，不会存进记录本，也不要发到聊天里。'),
           draft('bnk', { type: 'password', placeholder: 'API Key', 'aria-label': '币安 API Key' }), draft('bns', { type: 'password', placeholder: 'Secret Key', 'aria-label': '币安 Secret Key' }), ERR('bn'), btn('接上', async e => { const k = (S.draft.bnk || '').trim(), s = (S.draft.bns || '').trim(); if (!/^[A-Za-z0-9]{40,80}$/.test(k) || !/^[A-Za-z0-9]{40,80}$/.test(s)) { S.draft.bnErr = '两串都要完整粘贴，只有字母和数字。'; return paint(true); } e.target.disabled = true; S.draft.bnErr = '正在试…'; paint(true); try { S.bn = await Net.binance({ k, s }, S.bnUrl); Book.write('desk-bn', { k, s }); S.draft.bnk = S.draft.bns = S.draft.bnErr = ''; takeDeals(); toast('接上了'); } catch (x) { S.draft.bnErr = bnSay(x); } paint(true); }, 'blue')]),
     card(4, '4. Grok Bot', g ? '今天交了' : bot ? '接上了' : '', h('div', {}, '它挑币，写进记录本，再叫 Claude 来评估。给它一把只开得了记录本的钥匙，再发一段话，做一次就行。'), bot && h('div.tip', {}, h('div', {}, `钥匙能用，它最近一次来是 ${since(tokyo(bot.at))}。${bot.err ? `那次没算出来：${bot.err}` : ''}`)),
-      steps(h('span', {}, '点 ', link('去 GitHub 给它做一把钥匙', Book.botKeyUrl), '，名字和权限已经填好了。在 Repository access 选 Only select repositories，再选 ', h('b', {}, Book.repo.split('/')[1]), '。拉到最下面，点 Generate token，复制那一长串。'), '点下面的按钮，把话发给 Grok Bot。以前发过别的也没关系，以这段为准。', '它会弹出一张填钥匙的卡片，把那一长串粘贴进去。只贴在卡片里，不要发在聊天里。填好以后，连它自己也看不到。'),
+      steps('点下面的按钮复制一段话，发给 Grok Bot。以前发过别的也没关系，以这段为准。', h('span', {}, '它弹出一张填钥匙的卡片以后，点 ', link('去 GitHub 给它做一把钥匙', Book.botKeyUrl), '，名字和权限已经填好了。在 Repository access 选 Only select repositories，再选 ', h('b', {}, Book.repo.split('/')[1]), '。拉到最下面，点 Generate token，复制那一长串。'), '回到 Grok Bot，把那一长串粘贴进卡片。只贴在卡片里，不要发在聊天里。填好以后，连它自己也看不到。'),
       btn('复制给 Grok Bot 的话', () => copy(grokText(), '已复制，去发给 Grok Bot'), 'blue'),
       h('div.mute', {}, '它写不进记录本的时候，把它发来的整段消息贴到这里，效果一样：'), draft('grok', { rows: 4, placeholder: '粘贴 Grok Bot 的消息', 'aria-label': 'Grok Bot 的消息' }, 'textarea'), ERR('grok'), btn('收下', takeGrok, 'line')),
     card(0, '检查一遍', '', h('div.mute', {}, '哪里不对劲的时候点一下，看看是哪一处没连上。'), S.test && h('div', {}, S.test.map(t => h('div.between.row', {}, h('span', {}, t[0]), h('b' + (t[1] === true ? '.blue' : t[1] === null ? '.mute' : '.red'), {}, t[1] === true ? '通' : t[1] === null ? '…' : t[1])))), btn('检查', selfTest, 'line')),
@@ -86,7 +86,7 @@ function paint(force) {
   v.className = S.tab; v.replaceChildren(...TABS.find(t => t[0] === S.tab)[2]().flat().filter(Boolean)); document.getElementById('demo').replaceChildren(...(S.demo ? [demoBar()] : []));
   document.getElementById('nav').replaceChildren(h('div.brand', {}, '选币工作台'), ...TABS.map(t => btn(t[1], () => go(t[0]), '', { 'aria-current': S.tab === t[0] ? 'page' : null })));
 }
-function go(t) { S.tab = t; scrollTo(0, 0); paint(true); if (t === 'today' && !S.demo && !S.calc) calc(); if (t === 'log' && !S.demo && !S.old) { S.old = 1; Book.history().then(n => n && paint()).catch(() => { S.old = 0; }); } }
+function go(t) { S.tab = t; scrollTo(0, 0); paint(true); if (t === 'today' && !S.demo && !S.calc) calc(); }
 async function boot() {
   Book.wire(() => { const m = Book.data.money, w = Book.data.work, b = Core.book(Book.data.trades, {}, +(m.small || 100)); return [...b.hold.map(z => z.a), `pot=${+b.pot.toFixed(2)}`, m.wallet && 'wallet=' + m.wallet, m.sol && 'sol=' + m.sol, w && (w.on ? 'on=' : 'off=') + w.at].filter(Boolean).join(' ') + '\n'; }); const q = new URLSearchParams(location.search);
   if (navigator.serviceWorker && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
@@ -96,6 +96,6 @@ async function boot() {
   let busy = 0, seen = ''; const now = () => [called(), flow()?.slow].join(); setInterval(() => { const e = document.getElementById('wait'), f = e && flow(); if (f) e.textContent = waited(f); }, 1000);
   setInterval(async () => { if (busy || S.demo || document.hidden || !Book.on || !COMING.includes(called())) return; busy = 1; try { if (await Book.moved()) await pull(); else if (now() !== seen) paint(); } catch { } seen = now(); busy = 0; }, 5000);
   // 开着不关，过了 9 点自己换成新的一天；刚开工、刚叫过 Claude 的半小时里，每分钟看一眼有没有新的，开工久了每 5 分钟看一眼
-  let n = 0; setInterval(() => { if (S.demo || document.hidden) return; const D = Book.data, t = Math.max(S.asked || 0, D.bell ? D.bell.u : 0, D.work ? Date.parse(D.work.at) : 0); if (S.calc && S.calc.day !== Core.clock().day) { S.calc = null; pull().then(() => calc()); } else if (Date.now() - t < 18e5 || working() && ++n % 5 === 0) pull(); }, 60000);
+  let n = 0, am = morning(Date.now()); setInterval(() => { if (S.demo || document.hidden) return; if (am !== morning(Date.now())) { am = !am; paint(); } const D = Book.data, t = Math.max(S.asked || 0, D.bell ? D.bell.u : 0, D.work ? Date.parse(D.work.at) : 0); if (S.calc && S.calc.day !== Core.clock().day) { S.calc = null; pull().then(() => calc()); } else if (Date.now() - t < 18e5 || S.hold || working() && ++n % 5 === 0) pull(); }, 60000);
 }
 boot();

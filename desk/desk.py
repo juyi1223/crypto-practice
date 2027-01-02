@@ -323,7 +323,7 @@ def daily(A, held):
         T.append((f'小头开关开着，今天挑出 {len(buy)} 个：{names}。手上还能放 {room} 个，每个 {pot * s["share"]:.3g} USDT。先别买，到工作台审完再买。' if room > 0 else
                   f'小头开关开着，今天挑出 {len(buy)} 个，不过手上已经有 {len(hold)} 个，满了，今天不买。') if buy else '小头开关开着，今天没有挑到币。')
     else:
-        T.append(f'小头开关关着（比特币要收在 {need(K, last, R):,.0f} 以上），今天不买。' + (f'名单只供核对：{names}。' if buy else ''))
+        T.append(f'小头开关关着（比特币要收在 {need(K, last, R):,.0f} 以上），今天不买。')
     if old:
         T.append(f'{"、".join(old)} 被币安下架，没有新价格了，所以也要卖。')
     lost = [h for h in held if h.lower() not in found]
@@ -382,8 +382,8 @@ def when(t):
 def tell(o, T, hot):
     """看完一次，给主人的一句话。"""
     n = '、'.join(r[1] for r in hot[:8]) + (f' 等 {len(hot)} 个' if len(hot) > 8 else '')
-    return [f'开工了，看了 {o["seen"]} 个币。比特币现在 {float(o["btc"]):,.0f}，照这个价收盘，小头' + ('能买' if o['switch'] == '开' else '还不能买') +
-            (f'，会上明天名单的有 {len(hot)} 个：{n}。' if hot else '，也没有币会上明天的名单。')] + [t for _, t in T] + ['已经交给 Claude 评估，结果会写在工作台上。']
+    return [f'开工了，看了 {o["seen"]} 个币。比特币现在 {float(o["btc"]):,.0f}，照这个价收盘，小头' +
+            ('还不能买。' if o['switch'] != '开' else f'能买，会上明天名单的有 {len(hot)} 个：{n}。' if hot else '能买，不过没有币会上明天的名单。')] + [t for _, t in T] + ['已经交给 Claude 评估，结果会写在工作台上。']
 
 
 def todo(*t):
