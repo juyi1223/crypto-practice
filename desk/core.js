@@ -29,7 +29,8 @@ const Core = (() => {
   // 从买的那天起一天天看，第一次该卖是哪天动手。漏看几天也不会忘
   const dueDay = (k, R, K, from) => { for (let i = 0; i < k.length; i++) { const d = iso(k[i][0]); if (d >= from && mustSell(k.slice(0, i + 1), R, sw(K, R, d).on)) return plus(d, 1); } return ''; };
   const usable = (L, R) => L.filter(x => !x.stockState && !x.rwaInfo && !R.skip.includes(x.symbol));
-  const wanted = (L, R) => usable(L, R).filter(x => !x.offline && !x.fullyDelisted && +(x.volume24h || 0) > R.small.volume * .3);
+  // 每个能买卖的币都看一遍。列表里的 24 小时成交额和日线的对不上，拿它先筛会漏币
+  const wanted = (L, R) => usable(L, R).filter(x => !x.offline && !x.fullyDelisted);
 
   // Grok Bot 交来的名单：每一行都是文字，校验码对不上就是抄错了
   const ROWS = ['buy', 'hold', 'wallet'], HEAD = ['day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules', 'read'];

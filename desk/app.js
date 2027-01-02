@@ -32,15 +32,17 @@ const notMine = w => { Book.mark('money', { ...Book.data.money, skip: [...(Book.
 const synced = () => { S.sync = !Book.on ? 'off' : Book.left ? 'left' : 'ok'; S.why = Book.last; paint(); };
 
 // ---- 重算 ---- 一天算一次，结果留在本机
+// 算法改了就加一，设备上存着的旧结果不再用
+const WAY = 2;
 async function calc(force) {
   if (S.step) return; const { day: d, close } = Core.clock(), held = Core.book(Book.data.trades).hold, want = held.map(x => x.k), old = Book.read('desk-calc'); S.fail = null;
   // 今天算过的先拿来用；过了一小时，在后台重新算一遍
-  if (old && old.day === d && old.v === S.R.v && want.every(k => k in old.line)) { S.calc = old; paint(); if (!force && Date.now() - old.at < 36e5) return; }
+  if (old && old.day === d && old.v === S.R.v && old.way === WAY && want.every(k => k in old.line)) { S.calc = old; paint(); if (!force && Date.now() - old.at < 36e5) return; }
   const say = t => { S.step = t; if (!S.calc) paint(); };
   try {
     say('正在读比特币的价格'); const first = Core.plus(S.R.from < close ? S.R.from : close, 1 - S.R.big.ma), hint = {}; if (S.got.review?.btc) hint[Core.plus(S.got.review.day, -1)] = { v: +S.got.review.btc, by: 'Claude' };
     const { K, src } = await Net.btc(first, close, hint); say('正在读钱包里的币'); const L = await Net.list(), by = new Map(Core.usable(L, S.R).map(x => [key(x.chainId, x.contractAddress), x])), list = Core.wanted(L, S.R); for (const k of want) if (by.has(k) && !list.includes(by.get(k))) list.push(by.get(k));
-    const ks = {}, lost = []; let n = 0; await Net.pool(list, 12, async x => { const k = key(x.chainId, x.contractAddress); try { ks[k] = await Net.candles(x); } catch { lost.push(x.symbol); } if (++n % 8 === 0) say(`正在一个个算，${n} / ${list.length}`); });
+    const ks = {}, lost = []; let n = 0; await Net.pool(list, 16, async x => { const k = key(x.chainId, x.contractAddress); try { ks[k] = await Net.candles(x); } catch { lost.push(x.symbol); } if (++n % 8 === 0) say(`正在一个个算，${n} / ${list.length}`); });
     if (lost.length > list.length * .05) throw Object.assign(new Error(), { code: 'coins', n: lost.length }); S.calc = result({ d, close, K, src, list, ks, held, lost, seen: list.length }); Book.write('desk-calc', S.calc);
   } catch (e) { S.fail = e; } S.step = ''; paint();
 }
@@ -54,7 +56,7 @@ function result({ d, close, K, src, list, ks, held, lost = [], seen }) {
   }
   // 手上的币：币安不再更新价格，就当下架，要卖；只是这次没读到，就先不下结论
   for (const k of since.keys()) if (!(k in line)) { const x = list.find(y => key(y.chainId, y.contractAddress) === k); line[k] = x && lost.includes(x.symbol) ? { lost: true, sell: !sw.on } : { gone: true, sell: true }; }
-  picks.sort((a, b) => b.vol - a.vol); return { v: R.v, at: Date.now(), day: d, close, src, seen, lost, sw, big: B, picks, line, px, info };
+  picks.sort((a, b) => b.vol - a.vol); return { v: R.v, way: WAY, at: Date.now(), day: d, close, src, seen, lost, sw, big: B, picks, line, px, info };
 }
 
 // ---- 同步 ----
@@ -76,7 +78,7 @@ function today() {
   const head = S.step && !c ? '正在算今天的名单' : !c ? '今天没算出来' : sells.length ? `今天先卖 ${sells.length} 个` : off ? '今天不用买' : ask ? `${ask} 个币等你审` : buy ? `审完了，去买 ${buy} 个` : own ? '今天做完了' : !all.length ? '今天没有挑到币' : broke ? '小头先停' : '今天不买';
   const diff = g && c ? all.filter(x => x.grok && x.mine === false || !x.grok && x.mine && !x.own || x.grok && x.mine && !x.same).length + ((g.switch === '开') !== c.sw.on ? 1 : 0) : 0;
   const gt = S.got.listErr === 'sum' && !S.demo ? 'Grok Bot 的名单抄错了数字，先看重算的' : g ? `Grok Bot ${hm(g.at)} 交了 ${g.buy.length} 个` : 'Grok Bot 还没交，网页自己算好了，照样能审', ct = !c || !g ? '' : diff ? `，有 ${diff} 处对不上` : '，重算一样';
-  const why = S.step && !c ? S.step + '，大约十几秒。' : !c ? lostWhy() : (off ? `比特币要收在 ${num(c.sw.ma)} 以上，小头才开工。` + (all.length ? `下面 ${all.length} 个只用来核对，不用买。` : '') : !all.length ? `看了 ${c.seen} 个币，没有一个创 20 天新高。这很正常。` : `${gt}${ct}。` + (rv ? bad ? `Claude 拦下 ${bad} 个，剩下的你来定。` : 'Claude 查完了，都能买。' : 'Claude 还没评估。')) + (c.lost.length ? `${c.lost.join('、')} 没读到，先不算。` : '');
+  const why = S.step && !c ? S.step + '，大约二十秒。' : !c ? lostWhy() : (off ? `比特币要收在 ${num(c.sw.ma)} 以上，小头才开工。` + (all.length ? `下面 ${all.length} 个只用来核对，不用买。` : '') : !all.length ? `看了 ${c.seen} 个币，没有一个创 20 天新高。这很正常。` : `${gt}${ct}。` + (rv ? bad ? `Claude 拦下 ${bad} 个，剩下的你来定。` : 'Claude 查完了，都能买。' : 'Claude 还没评估。')) + (c.lost.length ? `${c.lost.join('、')} 没读到，先不算。` : '');
   const act = c && c.big.act !== '不动' ? c.big.act : '';
   return [h('div.main', {},
     h('header', {}, h('div.mute', {}, `${E.full}，按早上 9 点的收盘算`), h('h1', {}, head), h('div.why', {}, why)),
