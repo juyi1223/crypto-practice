@@ -65,6 +65,8 @@ const Core = (() => {
   const stopBy = x => x.grok && x.mine === false ? '重算的名单里没有它' : x.grok && x.mine && !x.same ? '价格和重算的对不上' : +x.tax > 0 ? `买卖要扣 ${+(x.tax * 100).toFixed(1)}% 的税` : (x.risk || []).length ? x.risk.join('、') : '';
 
   // ---- 账本 ---- 一行一笔：{id, at, day, side: 买|卖|转, part: 小头|大头, s, c, a, qty, usdt, src}
+  // 自动买卖的程序自己的账 auto-log.json，变成一样的几行。试买卖那次不算
+  const bot = L => !L ? [] : [...(L.rows || []).filter(r => r.part === '小头'), ...(L.out ? [{ id: '抽回本金', at: L.out.day + 'T03:00:00.000Z', day: L.out.day, side: '转', part: '小头', s: 'USDT', c: '', a: '', qty: 0, usdt: L.out.usdt, src: '程序' }] : [])];
   function book(rows, price = {}, start = 0) {
     const H = new Map(), done = [], sort = [...rows].filter(r => !r.del).sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0); let cash = start, out = 0;
     for (const r of sort) {
@@ -72,7 +74,7 @@ const Core = (() => {
       const k = key(r.c, r.a); let h = H.get(k);
       if (r.side === '买') { if (!h) H.set(k, h = { k, s: r.s, c: r.c, a: r.a, qty: 0, cost: 0, day: r.day, rows: [] }); h.qty += r.qty; h.cost += r.usdt; h.rows.push(r); cash -= r.usdt; }
       else if (h) {
-        const part = Math.min(1, r.qty / h.qty), cost = h.cost * part; cash += r.usdt; h.got = (h.got || 0) + r.usdt; h.gone = (h.gone || 0) + cost; h.qty -= r.qty; h.cost -= cost; h.rows.push(r);
+        const part = r.src === '程序' && !r.some ? 1 : Math.min(1, r.qty / h.qty), cost = h.cost * part; cash += r.usdt; h.got = (h.got || 0) + r.usdt; h.gone = (h.gone || 0) + cost; h.qty -= r.qty; h.cost -= cost; h.rows.push(r);
         if (h.qty <= 1e-9 || part > .995) { done.push({ k, s: h.s, c: h.c, a: h.a, from: h.day, to: r.day, cost: h.gone, got: h.got, rows: h.rows }); H.delete(k); }
       }
     }
@@ -105,6 +107,6 @@ const Core = (() => {
   const qty = x => x >= 1000 ? num(x) : x >= 1 ? String(+x.toFixed(2)) : String(+Number(x).toPrecision(3));
   const date = d => { const [y, m, n] = d.split('-').map(Number); return { y, m, n, md: `${m} 月 ${n} 日`, full: `${y} 年 ${m} 月 ${n} 日` }; };
   const pct = (x, n = 0) => (x > 0 ? '+' : x < 0 ? '−' : '') + num(Math.abs(x) * 100, n) + '%';
-  return { iso, plus, clock, mean, gaps, big, sw, pick, lowLine, nextLow, mustSell, dueDay, usable, wanted, LIVE, stamp, readList, readLive, key, coin, merge, stopBy, book, settle, bigBook, join, num, price, money, u, qty, date, pct };
+  return { iso, plus, clock, mean, gaps, big, sw, pick, lowLine, nextLow, mustSell, dueDay, usable, wanted, LIVE, stamp, readList, readLive, key, coin, merge, stopBy, bot, book, settle, bigBook, join, num, price, money, u, qty, date, pct };
 })();
 if (typeof module !== 'undefined') module.exports = Core;
