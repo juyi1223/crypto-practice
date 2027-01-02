@@ -182,6 +182,19 @@ def wallet(address, chains, own):
     return out
 
 
+def purse(A, L):
+    """按填了的地址去读：返回 (每个币一行, 真正读到了哪几条链, 有没有读不到的)。别的链不在里面，没看到不等于没有。"""
+    own, rows, read = {(str(x['chainId']), x['contractAddress'].lower()) for x in L}, [], []
+    try:
+        for k, chains in (('wallet', ('56', '1', '8453')), ('sol', ('CT_501',))):
+            if A.get(k):
+                rows += wallet(A[k], chains, own)
+                read += chains
+    except Stop:
+        return rows, ','.join(read), True
+    return rows, ','.join(read), False
+
+
 def g(x):
     """价格写成普通小数，不写成 1.2e-06，网页和程序才对得上。"""
     return f'{x:.15f}'.rstrip('0').rstrip('.') if abs(x) < 1e-4 else f'{x:.6g}' if x < 1e5 else f'{x:.0f}'
@@ -190,7 +203,7 @@ def g(x):
 def stamp(o):
     """校验码：抄错一个数字，网页就看得出来。"""
     rows = [','.join(r) for k in ('buy', 'hold', 'wallet') for r in o[k]]
-    return hashlib.sha256('|'.join([o[k] for k in ('day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules')] + rows).encode()).hexdigest()[:8]
+    return hashlib.sha256('|'.join([o[k] for k in ('day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules', 'read')] + rows).encode()).hexdigest()[:8]
 
 
 def usd(v):
@@ -239,15 +252,10 @@ def main(argv):
     buy.sort(key=lambda r: -r[0])
     with cf.ThreadPoolExecutor(8) as ex:
         safe = list(ex.map(lambda r: audit(r[1]), buy))
-    W, own, blind = [], {(str(x['chainId']), x['contractAddress'].lower()) for x in L}, False
-    try:
-        for key, chains in (('wallet', ('56', '1', '8453')), ('sol', ('CT_501',))):
-            W += wallet(A[key], chains, own) if A.get(key) else []
-    except Stop:
-        blind = True
+    W, read, blind = purse(A, L)
     now = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
     o = {'v': 1, 'by': 'Grok Bot', 'at': f'{now:%Y-%m-%d %H:%M}', 'day': str(last + DAY), 'close': str(last), 'btc': f'{c:.2f}', 'ma50': f'{m50:.2f}', 'ma100': f'{B["ma"]:.2f}',
-         'switch': '开' if sw else '关', 'big': B['act'], 'seen': str(len(seen)), 'rules': R['v'],
+         'switch': '开' if sw else '关', 'big': B['act'], 'seen': str(len(seen)), 'rules': R['v'], 'read': read,
          'buy': [[x['symbol'], str(x['chainId']), x['contractAddress'], g(p), g(hi), g(low), f'{v:.0f}', a[0], a[1], '、'.join(a[2]), '、'.join(a[3])] for (v, x, p, hi, low), a in zip(buy, safe)],
          'hold': hold, 'wallet': W}
     o['sum'] = stamp(o)
@@ -256,7 +264,7 @@ def main(argv):
     T.append({'买': '大头今天要买：撤掉没成交的低买单，把大头剩下的钱全部买成比特币，中午前做完。', '卖': '大头今天要卖：大头的比特币全部卖成 USDT，中午前做完。'}.get(B['act']) or
              (f'大头不动，拿着比特币。' if B['on'] else f'大头不动，比特币收盘 {c:,.0f}，再涨 {B["buy"] / c - 1:.0%} 才到买入线 {B["buy"]:,.0f}。'))
     if sell:
-        T.append(f'小头今天要卖：{"、".join(sell)}，中午前在钱包里全部卖成 USDT。')
+        T.append(f'小头今天要卖：{"、".join(sell)}，中午前全部卖成 USDT。')
     names = '、'.join(r[1]['symbol'] for r in buy[:8]) + (f' 等 {len(buy)} 个' if len(buy) > 8 else '')
     if sw:
         room = s['max'] - len(hold) + len(sell)

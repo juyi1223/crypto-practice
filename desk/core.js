@@ -32,7 +32,7 @@ const Core = (() => {
   const wanted = (L, R) => usable(L, R).filter(x => !x.offline && !x.fullyDelisted && +(x.volume24h || 0) > R.small.volume * .3);
 
   // Grok Bot 交来的名单：每一行都是文字，校验码对不上就是抄错了
-  const ROWS = ['buy', 'hold', 'wallet'], HEAD = ['day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules'];
+  const ROWS = ['buy', 'hold', 'wallet'], HEAD = ['day', 'close', 'btc', 'ma50', 'ma100', 'switch', 'big', 'seen', 'rules', 'read'];
   async function stamp(o) {
     const t = [...HEAD.map(k => String(o[k] ?? '')), ...ROWS.flatMap(k => (o[k] || []).map(r => r.join(',')))].join('|');
     return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)))].map(x => x.toString(16).padStart(2, '0')).join('').slice(0, 8);
@@ -77,12 +77,13 @@ const Core = (() => {
   }
   // 钱包里真实的买卖，一行是 [符号, 链, 合约, 现在多少, 买几次, 买到多少, 花了多少, 卖几次, 卖掉多少, 收到多少, 第一次买, 最后一次买卖]
   const purse = r => ({ s: r[0], c: r[1], a: r[2], k: key(r[1], r[2]), qty: +r[3], nb: +r[4], bq: +r[5], bu: +r[6], ns: +r[7], sq: +r[8], su: +r[9], from: r[10] || r[11] || '' });
-  // 拿钱包和账本对一遍。t 是看钱包的时间，那以后记的先不管。fix：能直接改成真实数字的；gone：钱包里已经没有的；more：钱包里有、还没记的
-  function settle(rows, W, t, skip = []) {
-    const fix = [], gone = [], more = [], M = new Map(W.map(purse).map(w => [w.k, w])), hold = book(rows).hold, fresh = k => rows.some(r => !r.del && r.c && key(r.c, r.a) === k && Date.parse(r.at) > t - 3e5), off = (a, b, n) => Math.abs(a / b - 1) > n;
+  // 拿钱包和账本对一遍。t 是看钱包的时间，那以后记的先不管；read 是真正读到了的链，别的链没看到不等于没有
+  // fix：能直接改成真实数字的；gone：钱包里没有的，sure 是以前在钱包里看到过；more：钱包里有、还没记的
+  function settle(rows, W, t, skip = [], read = '') {
+    const on = String(read).split(','), fix = [], gone = [], more = [], M = new Map(W.map(purse).map(w => [w.k, w])), hold = book(rows).hold, fresh = k => rows.some(r => !r.del && r.c && key(r.c, r.a) === k && Date.parse(r.at) > t - 3e5), off = (a, b, n) => Math.abs(a / b - 1) > n;
     for (const h of hold) {
-      if (fresh(h.k)) continue; const w = M.get(h.k), r = h.rows[0];
-      if (!w || w.qty < h.qty * .02) gone.push({ ...h, su: w && h.rows.length === 1 && w.ns ? w.su : 0 });
+      if (fresh(h.k) || !on.includes(String(h.c)) || h.rows.some(r => r.ex)) continue; const w = M.get(h.k), r = h.rows[0];
+      if (!w || w.qty < h.qty * .02) gone.push({ ...h, sure: !!w || h.rows.some(r => r.src === '钱包'), su: w && h.rows.length === 1 && w.ns ? w.su : 0 });
       else if (h.rows.length === 1 && !w.ns && w.bu > 0 && !off(w.qty, w.bq, .02) && (!w.from || Math.abs(Date.parse(w.from.slice(0, 10)) - Date.parse(h.day)) <= MS) && ['估的', '手填'].includes(r.src) && (off(r.qty, w.bq, .001) || off(r.usdt, w.bu, .001))) fix.push({ ...r, qty: w.bq, usdt: +w.bu.toFixed(4), src: '钱包' });
     }
     for (const w of M.values()) if (!hold.some(h => h.k === w.k) && !skip.includes(w.k) && !fresh(w.k) && w.bu > 0 && w.qty > w.bq * .02) more.push({ ...w, usdt: +(w.bu * Math.min(1, w.qty / w.bq)).toFixed(4) });

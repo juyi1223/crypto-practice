@@ -47,7 +47,7 @@ const Net = (() => {
   const RPC = { 56: ['https://bsc-dataseed.bnbchain.org', 'https://bsc-rpc.publicnode.com', 'https://bsc.drpc.org'], 1: ['https://ethereum-rpc.publicnode.com', 'https://eth.drpc.org'], 8453: ['https://mainnet.base.org', 'https://base-rpc.publicnode.com'], CT_501: ['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'] };
   const rpc = async (url, method, params) => { const j = await ask(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }, 9000); if (j.error || j.result === undefined) throw err('rpc'); return j.result; };
   const isEvm = a => /^0x[0-9a-fA-F]{40}$/.test(a || ''), isSol = a => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a || '');
-  const canRead = (chain, w) => String(chain) === 'CT_501' ? isSol(w.sol) : !!RPC[chain] && isEvm(w.wallet);
+  const auto = chain => !!RPC[chain], canRead = (chain, w) => String(chain) === 'CT_501' ? isSol(w.sol) : !!RPC[chain] && isEvm(w.wallet);
   const units = (hex, dec) => { const s = BigInt(hex || '0x0').toString().padStart(dec + 1, '0'); return +(s.slice(0, -dec || undefined) + (dec ? '.' + s.slice(-dec) : '')); };
   async function balance(chain, token, w, dec) {
     if (!canRead(chain, w)) throw err('nowallet');
@@ -79,6 +79,6 @@ const Net = (() => {
       return { at: Date.now(), coins: acc.balances.map(b => [b.asset, +b.free + +b.locked]).filter(b => b[1] > 0), orders: open.filter(o => o.side === 'BUY').map(o => ({ p: +o.price, qty: +o.origQty - +o.executedQty })), deals: [...byOrder.values()] };
     } finally { L.close(); }
   }
-  return { ask, pool, btc, list, candles, balance, canRead, isEvm, isSol, sign, binance, unzip };
+  return { ask, pool, btc, list, candles, balance, auto, canRead, isEvm, isSol, sign, binance, unzip };
 })();
 if (typeof module !== 'undefined') module.exports = Net;
