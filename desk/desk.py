@@ -1,4 +1,4 @@
-"""选币工作台的选币程序。只读公开行情：不登录交易所、不下单、碰不到钱。
+"""选币工作台的选币程序。选币、看盘只读公开行情，不用登录，也不下单。
 
 Grok Bot 每次只运行这一条：每天早上 9:05 一次，主人点“开工”的时候一次。
     python3 desk.py go repo=主人/记录本 bell=门铃的号码
@@ -9,9 +9,12 @@ Grok Bot 每次只运行这一条：每天早上 9:05 一次，主人点“开�
     python3 desk.py [手上的币的合约地址 …] [pot=小头现在的总额] [wallet=钱包地址]     每天的名单
     python3 desk.py watch [和上面一样的参数] on=开工的时间 [bell=门铃的号码]           假装现在就收盘，照一样的规则看一次
 
+连小钱包（币安官方的 Agentic Wallet）。这一版只登录、看设置、问价，没有买卖，也没有转账：
+    python3 desk.py wallet repo=主人/记录本 [code=主人发来的 6 位码]
+
 核对用：at=2026-12-31 只算到这天收盘；from=2026-01-01 列出这天以后大头的买卖日；btc=价格 手动补昨天的收盘价
 """
-import base64, concurrent.futures as cf, contextlib, datetime as dt, hashlib, io, json, os, pathlib, random, re, subprocess, sys, time, urllib.error as ue, urllib.request as ur, uuid, zipfile
+import base64, concurrent.futures as cf, contextlib, datetime as dt, hashlib, io, json, os, pathlib, platform, random, re, shutil, subprocess, sys, time, urllib.error as ue, urllib.request as ur, uuid, zipfile
 
 SITE = 'https://juyi1223.github.io/crypto-practice/desk/'
 WEB3 = 'https://web3.binance.com/bapi/defi/'
@@ -470,6 +473,190 @@ def ring(repo):
         gh(f'repos/{repo}/git/refs/heads/{door}', 'DELETE')
 
 
+# ---- 小钱包 ---- 币安官方的 Agentic Wallet，用官方的命令行工具 baw。这一版只登录、看设置、看余额、问价：没有买卖，也没有转账
+TOOL, FROZEN, NODE, KIT = '@binance/agentic-wallet@1.13.3', '2026-12-20', 'v22.24.0', {}
+USDT = '0x55d398326f99059fF775485246999027B3197955'  # BSC 链上的 USDT
+OUT = 'NOT_LOGGED_IN', 'SESSION_EXPIRED'
+NO = {'NOT_LOGGED_IN': '没有登录', 'SESSION_EXPIRED': '登录过期了', 'PAIRING_LOCKED': '码错了 3 次，作废了', 'LOGIN_EXPIRED': '过了 5 分钟，作废了', 'NO_PENDING_LOGIN': '上一次的作废了', 'LOGIN_CANCELLED': '在 App 里点了取消',
+      'LOGIN_REJECTED': '币安为了安全没让登录', 'CLI_VERSION_UNSUPPORTED': '官方工具太旧，要换新的', 'APP_VERSION_UNSUPPORTED': '币安 App 太旧，要先更新', 'PAIRING_NOT_AVAILABLE': '币安现在不让登录，过一会儿再试'}
+
+
+class Refused(Stop):
+    """官方工具说不行。name 是它给的原因，more 是它附带的东西。"""
+    def __init__(self, e):
+        super().__init__(NO.get(e.get('name')) or e.get('message') or '没说原因')
+        self.name, self.more = e.get('name') or '', e.get('data') or {}
+
+
+def den():
+    """登录信息和官方工具都放在这里，只有这个账户打得开。"""
+    d = home().resolve() / 'desk-wallet'
+    d.mkdir(mode=0o700, exist_ok=True)
+    return d
+
+
+def kit():
+    """官方工具在哪、用什么环境变量跑。版本写死，它用到的东西也只要 FROZEN 那天以前的。电脑更新会把装的东西清掉，没了就重新装。"""
+    if KIT:
+        return KIT['js'], KIT['env']
+    d = den()
+    js, who = d / 'node_modules/@binance/agentic-wallet/dist/index.js', d / 'who'  # who：登录信息用它加密，不写死的话，电脑换了网卡就打不开
+    if not who.exists():
+        who.write_text(uuid.uuid4().hex)
+    env = {**{k: v for k, v in os.environ.items() if k != 'DESK_KEY'}, 'PATH': f'{d}/node/bin:' + os.environ.get('PATH', os.defpath), 'BINANCE_BAW_DIR': str(d), 'BINANCE_INSTANCE_ID': who.read_text(), 'NODE_USE_ENV_PROXY': '1', 'NO_COLOR': '1'}
+
+    def run(*a):
+        try:
+            return subprocess.run(a, env=env, cwd=d, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return subprocess.CompletedProcess(a, 1, '', type(e).__name__)
+    if not (re.match(r'(1[89]|[2-9]\d)\.', run('node', '-p', 'process.versions.node').stdout) and run('npm', '--version').returncode == 0):
+        name = f'node-{NODE}-linux-{"arm64" if platform.machine() in ("aarch64", "arm64") else "x64"}'
+        shutil.rmtree(d / 'node', ignore_errors=True)
+        try:
+            subprocess.run(['tar', 'xzf', '-'], cwd=d, input=raw(f'https://nodejs.org/dist/{NODE}/{name}.tar.gz', wait=120), check=True)
+            (d / name).rename(d / 'node')
+        except (OSError, subprocess.SubprocessError) as e:
+            raise Stop(f'这台电脑没有 Node，也没装上（{type(e).__name__}）')
+    try:
+        had = json.loads((js.parent.parent / 'package.json').read_text())['version']
+    except (OSError, ValueError, KeyError):
+        had = ''
+    if had != TOOL.rsplit('@', 1)[1] or not js.exists():
+        r = run('npm', 'install', '--prefix', str(d), '--ignore-scripts', '--omit=optional', '--no-audit', '--no-fund', f'--before={FROZEN}', TOOL)
+        if r.returncode or not js.exists():
+            raise Stop('官方工具没装上：' + (r.stderr.strip().split('\n')[-1][:160] or f'npm 回答 {r.returncode}'))
+    KIT.update(js=str(js), env=env)
+    return KIT['js'], env
+
+
+def baw(*a, wait=60):
+    """跑一下官方工具，返回它给的东西。"""
+    js, env = kit()
+    try:
+        p = subprocess.run(['node', js, *map(str, a), '--json'], env=env, cwd=env['BINANCE_BAW_DIR'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=wait)
+        o = json.loads(p.stdout[p.stdout.index('{'):])
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise Stop(f'小钱包的工具没有回答（{type(e).__name__}）')
+    if not o.get('success'):
+        raise Refused(o.get('error') or {})
+    return o['data']
+
+
+def price(c, a):
+    """这个币现在的价。"""
+    v = float((get(WEB3 + f'v4/public/wallet-direct/buw/wallet/market/token/dynamic/info/ai?chainId={c}&contractAddress={a}').get('data') or {}).get('price') or 0)
+    if not v > 0:
+        raise Stop('读不到现在的价')
+    return v
+
+
+def asked():
+    """拿 10 USDT 问一次价，只问不买。挑成交最多的那个币，看官方工具给的价和市场差多少。"""
+    x = max((x for x in coins(rules())[1] if str(x['chainId']) == '56'), key=lambda x: float(x.get('volume24h') or 0))
+    q = baw('market-order', 'quote', '--binanceChainId', '56', '--fromTokenQty', '10', '--fromToken', USDT, '--toToken', x['contractAddress'])
+    return 1 - float(q['toCoinAmount']) * price('56', x['contractAddress']) / 10
+
+
+def facts(now):
+    """小钱包现在的样子：地址、余额、主人在 App 里的设置、能登录到哪天。"""
+    c, B = baw('wallet', 'settings'), baw('wallet', 'balance', '--binanceChainId', '56')
+    has = lambda f: round(sum(float(x['balance']) for x in B if f(x)), 6)
+    return {'at': f'{now + dt.timedelta(hours=9):%Y-%m-%d %H:%M}', 'usdt': has(lambda x: x['address'].lower() == USDT.lower()), 'bnb': has(lambda x: x['symbol'] == 'BNB'), 'limit': float(c.get('dailyLimit') or 0), 'all': bool(c.get('tradeAllTokens')),
+            'dev': bool((c.get('devMode') or {}).get('enabled')), 'odd': c.get('abnormalTxnHandling'), 'until': c.get('signInMaxTime') or '', 'idle': c.get('inactiveSignOutTime') or ''}
+
+
+def wrong(f, now):
+    """主人在 App 里的设置哪里不对。"""
+    short = f['until'] and when(f['until']) - now < dt.timedelta(7)
+    return ([f'每天限额是 {f["limit"]:,.0f} 美元，改成 300'] if not 150 <= f['limit'] <= 1000 else []) + ([] if f['all'] else ['“可交易代币”还不是所有代币，改成所有代币']) + \
+        ([f'“最大登录时长”太短，{f["until"][:10]} 就要重新连，改成最长的'] if short else []) + (['把开发者模式关掉'] if f['dev'] else [])
+
+
+def log(repo, say, **more):
+    """把小钱包的样子记进记录本，只改说到的那几样。"""
+    try:
+        o = json.loads(read(repo, 'auto-log.json')[1] or '{}')
+    except ValueError:
+        o = {}
+    o['wallet'] = {**o.get('wallet', {}), **more}
+    save(repo, 'auto-log.json', json.dumps({'v': 1, **o}, ensure_ascii=False, indent=1) + '\n', f'Grok Bot：{say}')
+
+
+def link(argv):
+    """连小钱包。没连就印一个网址给主人，主人发来 6 位码再跑一次，连上以后核对设置、问一次价。"""
+    (A, _), now = words(argv), dt.datetime.now(dt.timezone.utc)
+    repo, door, on = A.get('repo', ''), den() / 'qr', den() / 'linked'
+    cmd, note = f'python3 desk.py wallet repo={repo}', ''
+
+    def out(say, *do):
+        print('\n==== 发给主人的话（原样发，不要改，别的不用说）====\n' + say)
+        todo(*(do or ['到此为止，不要自己用这个钱包买卖或者转账。']))
+    wait = f'主人发来 6 位码以后，马上运行 {cmd} code=那 6 位，再照它印的做。', f'主人说过期了，或者没打开，就重新运行 {cmd}。'
+    try:
+        with alone():
+            if A.get('code'):
+                try:
+                    baw('auth', 'verify', '--qrCodeId', door.read_text() if door.exists() else '-', '--code', A['code'], wait=330)
+                except Refused as e:
+                    if e.name == 'PAIRING_CODE_INVALID':
+                        return out(f'码不对，还能再试 {e.more.get("attemptsLeft", "几")} 次。看一眼币安 App，再发一次。', *wait)
+                    if e.name == 'INVALID_PARAMS':
+                        return out('码是 6 位字母或者数字，看一眼币安 App，再发一次。', *wait)
+                    if e.name == 'LOGIN_WAITING_CONFIRM':
+                        return out('先在币安 App 里点确认，它才会给你 6 位码，再把码发给我。', *wait)
+                    note = f'刚才没连上，{e}。重新来一次。'
+            try:
+                state = baw('wallet', 'status')['status']
+            except Refused as e:
+                if e.name not in OUT:
+                    raise
+                state = 'UNCONNECTED'
+            if state == 'CREATING':
+                return out('币安还在建钱包。过一分钟，再跟我说一次“连小钱包”。')
+            if state != 'CONNECTED':
+                q = baw('auth', 'signin')
+                if q.get('qrCodeId'):
+                    door.write_text(q['qrCodeId'])
+                    return out(f'{note}点这个网址，会打开币安 App：\n{q["urlForWeb"]}\n在 App 里点确认，它会给你 6 位码，把码发给我。要在 5 分钟内做完。', *wait)
+            f = facts(now)
+            f['address'] = next((x['address'] for x in baw('wallet', 'address')['addresses'] if x['binanceChainId'] == '56'), '')
+            try:
+                f['off'], tried = round(asked(), 4), ''
+            except (Stop, KeyError, TypeError, ValueError) as e:
+                f['off'], tried = None, f'{e}'
+            on.write_text(f['at'])
+    except Stop as e:
+        with contextlib.suppress(Stop):
+            log(repo, '小钱包没连上', err=f'{now:%m-%d %H:%M} {getattr(e, "name", "")} {e}')
+            ring(repo)
+        return out(f'小钱包没连上：{e}。已经告诉 Claude 了。')
+    fix = wrong(f, now)
+    with contextlib.suppress(Stop):
+        log(repo, '小钱包连上了', err='', **f)
+        ring(repo)
+    out('小钱包连上了。' + (f'还要在币安 App 的 Agentic Wallet 里改：{"；".join(fix)}。' if fix else f'设置都对：一天最多动 {f["limit"]:,.0f} 美元，什么币都能买{"，登录到 " + f["until"][:10] if f["until"] else ""}。') +
+        (f'问价也通了，和市场价差 {abs(f["off"]):.1%}。' if f['off'] is not None else f'问价没问成：{tried}。' if f['usdt'] >= 10 else '里面还没有钱，问不了价，以后再试。') + '先不用往里放钱。')
+
+
+def mind(repo, now):
+    """每天碰一下小钱包：两天没人用，币安会让它退出登录。退出了就告诉主人，只说一次。"""
+    on = home() / 'desk-wallet' / 'linked'
+    if not on.exists():
+        return []
+    try:
+        log(repo, '小钱包还连着', err='', **facts(now))
+    except Refused as e:
+        if e.name in OUT:
+            on.unlink()
+            with contextlib.suppress(Stop):
+                log(repo, '小钱包退出登录了', err=f'{now:%m-%d %H:%M} {e}')
+            return ['小钱包退出登录了。跟我说“连小钱包”，重新连一次。']
+    except (Stop, KeyError, TypeError, ValueError):
+        pass
+    return []
+
+
 def step(repo, S):
     """看一眼记录本，该做什么就做什么。S 记着上一次看到的，给 {} 就是从头看。返回给主人的话，没有事就是空的。"""
     now, say, call = dt.datetime.now(dt.timezone.utc), [], False
@@ -553,6 +740,7 @@ def go(argv):
             except Stop as e:
                 err = str(e)
             here(repo, err)
+            say = say + mind(repo, dt.datetime.now(dt.timezone.utc))
     except Shut as e:
         bell = f' bell={A["bell"]}' if A.get('bell') else ''
         return todo(f'钥匙没用上（{e}）。这次改用你的 GitHub 连接器，读仓库 {repo} 的 desk/hold.txt，里面只有一行，是运行程序要带的参数。',
@@ -603,6 +791,7 @@ def stay(argv):
 
 if __name__ == '__main__':
     try:
-        {'go': go, 'stay': stay, 'watch': watch}[sys.argv[1]](sys.argv[2:]) if sys.argv[1:2] and sys.argv[1] in ('go', 'stay', 'watch') else main(sys.argv[1:])
+        DO = {'go': go, 'stay': stay, 'watch': watch, 'wallet': link}
+        DO[sys.argv[1]](sys.argv[2:]) if len(sys.argv) > 1 and sys.argv[1] in DO else main(sys.argv[1:])
     except Stop as e:
         sys.exit(f'今天没算出来：{e}')
