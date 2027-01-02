@@ -1,0 +1,8 @@
+{
+  "v": "7",
+  "note": "规则只改这一个文件，网页和每天的程序都读它。数字的意思见 README",
+  "from": "2026-12-31",
+  "big": { "ma": 100, "band": 0.02, "peak": 124659, "lows": [0.4, 0.35, 0.3, 0.25, 0.2], "lowsFrom": "2027-01-02" },
+  "small": { "switch": 50, "high": 20, "low": 5, "volume": 100000, "share": 0.1, "max": 5, "double": 2, "stop": 0.5 },
+  "skip": ["USDC", "USD1", "U", "USDF", "XUSD", "USDE", "FRXUSD"]
+}

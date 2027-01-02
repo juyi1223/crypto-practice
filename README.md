@@ -8,6 +8,10 @@
 - **数据**：存在你自己的浏览器里，第一次打开以后没有网也能用。
 - **同步**：可以把记录存到你自己的私有仓库 `crypto-practice-records`，步骤在软件里。钥匙只留在你的设备上。这个公开仓库里没有任何个人记录。
 
+## 选币工作台
+
+`desk/` 里是另一个网页：https://juyi1223.github.io/crypto-practice/desk/ 。它用真实行情，每天早上列出该看的币，说明见 [desk/README.md](desk/README.md)。
+
 ## 给改代码的人
 
 没有构建步骤，全是普通的 HTML、CSS 和 JavaScript。改完以后运行 `python3 tools/build.py`，它会给文件换上新版本号，再提交到 `main`，网页几分钟内更新。
